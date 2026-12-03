@@ -1,0 +1,1 @@
+"""VA Scanner Backend Application."""

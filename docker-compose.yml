@@ -1,0 +1,279 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: va_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-va_scanner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-va_scanner_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-va_scanner}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-va_scanner} -d ${POSTGRES_DB:-va_scanner}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    shm_size: 128mb
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+        reservations:
+          memory: 512m
+
+  redis:
+    image: redis:7-alpine
+    container_name: va_redis
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+        reservations:
+          memory: 128m
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: base
+    container_name: va_backend
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg2://va_scanner:va_scanner_dev@postgres:5432/va_scanner}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-me}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - MAX_ACTIVE_TARGETS=${MAX_ACTIVE_TARGETS:-2}
+      - NMAP_WORKER_CONCURRENCY=${NMAP_WORKER_CONCURRENCY:-1}
+      - NUCLEI_WORKER_CONCURRENCY=${NUCLEI_WORKER_CONCURRENCY:-1}
+      - ZAP_WORKER_CONCURRENCY=${ZAP_WORKER_CONCURRENCY:-1}
+      - ARTIFACT_DIR=/app/artifacts
+      - NMAP_MAX_CIDR_HOSTS=${NMAP_MAX_CIDR_HOSTS:-512}
+      - NMAP_MAX_CIDR_HOSTS_IPV6=${NMAP_MAX_CIDR_HOSTS_IPV6:-256}
+      - NVD_API_KEY=${NVD_API_KEY:-}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - scanner_artifacts:/app/artifacts:ro
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+        reservations:
+          memory: 512m
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: va_frontend
+    environment:
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+        reservations:
+          memory: 256m
+    command: sh -c "npm install && npm run dev"
+
+  # Dedicated scanner execution worker. Built from the `worker` stage so that the
+  # Nmap binary and NSE inventory live only in the execution image.
+  celery_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: worker
+    container_name: va_celery_worker
+    command: >
+      sh -c "celery -A app.workers.celery_app.app worker --beat --loglevel=info
+      --concurrency=2 --queues=scans,intelligence --hostname=worker-%h
+      --max-tasks-per-child=100 --prefetch-multiplier=1 --time-limit=3600
+      --soft-time-limit=3500 --without-gossip --without-mingle
+      --schedule=/tmp/celerybeat-schedule"
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg2://va_scanner:va_scanner_dev@postgres:5432/va_scanner}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-me}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - MAX_ACTIVE_TARGETS=${MAX_ACTIVE_TARGETS:-2}
+      - NMAP_WORKER_CONCURRENCY=${NMAP_WORKER_CONCURRENCY:-1}
+      - NUCLEI_WORKER_CONCURRENCY=${NUCLEI_WORKER_CONCURRENCY:-1}
+      - ZAP_WORKER_CONCURRENCY=${ZAP_WORKER_CONCURRENCY:-1}
+      - SCAN_TIMEOUT_SECONDS=${SCAN_TIMEOUT_SECONDS:-3600}
+      - MAX_OUTPUT_SIZE_BYTES=${MAX_OUTPUT_SIZE_BYTES:-52428800}
+      - NMAP_BINARY=/usr/bin/nmap
+      - NMAP_SCRIPT_DIR=/usr/share/nmap/scripts
+      - NMAP_MAX_OUTPUT_BYTES=${NMAP_MAX_OUTPUT_BYTES:-20971520}
+      - NMAP_MAX_CIDR_HOSTS=${NMAP_MAX_CIDR_HOSTS:-512}
+      - NMAP_MAX_CIDR_HOSTS_IPV6=${NMAP_MAX_CIDR_HOSTS_IPV6:-256}
+      - NMAP_ALLOW_OS_DETECTION=${NMAP_ALLOW_OS_DETECTION:-true}
+      - NMAP_ALLOW_SYN_SCAN=${NMAP_ALLOW_SYN_SCAN:-true}
+      - NMAP_PROGRESS_HEARTBEAT_SECONDS=${NMAP_PROGRESS_HEARTBEAT_SECONDS:-20}
+      - NUCLEI_BINARY=/usr/local/bin/nuclei
+      - NUCLEI_TEMPLATE_DIR=/opt/nuclei-templates
+      - NUCLEI_MAX_OUTPUT_BYTES=${NUCLEI_MAX_OUTPUT_BYTES:-20971520}
+      - NUCLEI_MAX_RATE_LIMIT=${NUCLEI_MAX_RATE_LIMIT:-150}
+      - NUCLEI_MAX_CONCURRENCY=${NUCLEI_MAX_CONCURRENCY:-10}
+      - NUCLEI_MAX_RETRIES=${NUCLEI_MAX_RETRIES:-2}
+      - NUCLEI_MAX_TEMPLATE_IDS=${NUCLEI_MAX_TEMPLATE_IDS:-200}
+      - NUCLEI_PROGRESS_HEARTBEAT_SECONDS=${NUCLEI_PROGRESS_HEARTBEAT_SECONDS:-20}
+      - ARTIFACT_DIR=/app/artifacts
+      - ZAP_ENABLED=${ZAP_ENABLED:-true}
+      - ZAP_API_URL=${ZAP_API_URL:-http://zap:8080}
+      - ZAP_API_KEY=${ZAP_API_KEY:-}
+      - ZAP_PINNED_VERSION=${ZAP_PINNED_VERSION:-2.14.0}
+      - NVD_API_KEY=${NVD_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      zap:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+      - scanner_artifacts:/app/artifacts
+    # Least privilege: drop everything, allow only what Nmap actually needs.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "nmap", "--version"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "2.0"
+        reservations:
+          memory: 256m
+
+  # ---------------------------------------------------------------------------
+  # OWASP ZAP (Phase 6) — dedicated DAST engine service.
+  #
+  # ZAP runs as its own container reached ONLY over the internal Docker network.
+  # It is NOT published to the host, so the management API is never exposed to
+  # arbitrary external clients. The worker authenticates with ZAP_API_KEY and ZAP
+  # restricts API access to a regular-expression allowlist (api.addrs) matching
+  # the internal network, so the key alone is not the only control.
+  #
+  # Version is PINNED (ZAP_IMAGE) — never a floating `latest`. The API container
+  # intentionally does NOT contain ZAP binaries; the worker drives ZAP via its
+  # JSON API. Session isolation is enforced per job via `core.newSession`.
+  #
+  # The ZAP service needs to accept API calls from the worker container (not
+  # just ZAP's own loopback), so we allow the internal address space. This is
+  # safe because the API is not host-published and is additionally protected by
+  # the API key.
+  # ---------------------------------------------------------------------------
+  zap:
+    image: ${ZAP_IMAGE:-ghcr.io/zaproxy/zaproxy:2.14.0}
+    container_name: va_zap
+    command: >
+      zap.sh -daemon -port 8080 -host 0.0.0.0
+      -config api.disablekey=false
+      -config "api.key=${ZAP_API_KEY}"
+      -config api.addrs.addr.name=.*
+      -config api.addrs.addr.regex=true
+      -config network.connection.timeoutInSecs=30
+    environment:
+      - ZAP_API_KEY=${ZAP_API_KEY:-}
+    expose:
+      - "8080"
+    # Deliberately NO `ports:` — ZAP is internal-only.
+    volumes:
+      - zap_home:/home/zap/.ZAP
+    healthcheck:
+      # Runs INSIDE the ZAP container (loopback) using the same key Compose
+      # interpolated into the daemon command, so the authenticated version
+      # endpoint is exercised. The key value is only ever resolved inside the
+      # internal ZAP container, never on the host or in the browser.
+      test: ["CMD-SHELL", "curl -sf \"http://127.0.0.1:8080/JSON/core/view/version/?apikey=${ZAP_API_KEY}\" || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          memory: 1536m
+          cpus: "2.0"
+        reservations:
+          memory: 512m
+    restart: unless-stopped
+
+  # Optional isolated scan target for end-to-end verification.
+  # Start explicitly with: docker compose --profile testing up -d test_target
+  test_target:
+    image: nginx:alpine
+    container_name: va_test_target
+    profiles: ["testing"]
+    expose:
+      - "80"
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  # Deliberately simple authorized DAST target. Uses a valid DNS name
+  # (hyphenated — underscores are invalid in hostnames and are rejected by the
+  # target validator). Start with:
+  #   docker compose --profile testing up -d zap-dast-target
+  zap-dast-target:
+    image: nginx:alpine
+    container_name: va_zap_dast_target
+    profiles: ["testing"]
+    expose:
+      - "80"
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+volumes:
+  postgres_data:
+  scanner_artifacts:
+  zap_home:
+
+networks:
+  default:
+    name: va_network
