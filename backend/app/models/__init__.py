@@ -8,7 +8,14 @@ from app.models.scan import ScanJob, ScanEvent
 from app.models.nmap import ScanHost, ScanPort, ScanScriptResult, ScanArtifact
 from app.models.finding import Finding, FindingEvidence, VulnerabilityReference
 from app.models.scanner import ScannerIntegration, ScannerProfile
-from app.models.report import Report, AuditLog
+from app.models.report import Report, ReportArtifact, AuditLog
+from app.models.ai import (
+    AIProviderConfig,
+    AIAnalysisJob,
+    AIMCPCallLog,
+    AIMode,
+    DataCategory,
+)
 from app.models.intelligence import (
     KnowledgeBase,
     AIAnalysisCache,
@@ -42,7 +49,13 @@ __all__ = [
     "ScannerIntegration",
     "ScannerProfile",
     "Report",
+    "ReportArtifact",
     "AuditLog",
+    "AIProviderConfig",
+    "AIAnalysisJob",
+    "AIMCPCallLog",
+    "AIMode",
+    "DataCategory",
     "KnowledgeBase",
     "AIAnalysisCache",
     "CveIntelligence",

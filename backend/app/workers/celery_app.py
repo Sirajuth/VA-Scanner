@@ -3,6 +3,7 @@
 import os
 
 from celery import Celery
+from kombu import Queue
 
 from app.config import settings
 
@@ -13,6 +14,8 @@ app = Celery(
     include=[
         "app.workers.scan_tasks",
         "app.workers.intelligence_tasks",
+        "app.workers.ai_tasks",
+        "app.workers.report_tasks",
     ],
 )
 
@@ -28,6 +31,15 @@ app.conf.update(
     worker_prefetch_multiplier=1,
     worker_concurrency=int(os.getenv("SCANNER_WORKER_CONCURRENCY", "1")),
     task_default_queue="scans",
+    # Explicit queue declarations isolate AI from scanner capacity.
+    task_queues=(
+        Queue("scans"),
+        Queue("intelligence"),
+        Queue("ai"),
+        # Dedicated reporting queue so report rendering never consumes scanner
+        # worker slots.
+        Queue("reports"),
+    ),
     task_routes={
         "app.workers.scan_tasks.execute_scan_task": {"queue": "scans"},
         "app.workers.scan_tasks.dispatch_queued_jobs_task": {"queue": "scans"},
@@ -38,6 +50,11 @@ app.conf.update(
         "app.workers.intelligence_tasks.sync_epss_task": {"queue": "intelligence"},
         "app.workers.intelligence_tasks.enrich_findings_batch_task": {"queue": "intelligence"},
         "app.workers.intelligence_tasks.sync_cwe_task": {"queue": "intelligence"},
+        # AI tasks run on a DEDICATED queue, isolated from scanner capacity so
+        # AI work can never starve scanner workers.
+        "app.workers.ai_tasks.run_ai_analysis_task": {"queue": "ai"},
+        "app.workers.report_tasks.generate_report_task": {"queue": "reports"},
+        "app.workers.report_tasks.recover_stale_reports_task": {"queue": "reports"},
     },
     task_time_limit=int(os.getenv("SCAN_TIMEOUT_SECONDS", "3600")),
     task_soft_time_limit=int(os.getenv("SCAN_SOFT_TIMEOUT_SECONDS", "3500")),
@@ -48,6 +65,18 @@ app.conf.update(
             "rate_limit": int(os.getenv("SCANNER_TASK_RATE_LIMIT", "10")),
             "time_limit": int(os.getenv("SCAN_TIMEOUT_SECONDS", "3600")),
             "soft_time_limit": int(os.getenv("SCAN_SOFT_TIMEOUT_SECONDS", "3500")),
+        },
+        "app.workers.ai_tasks.run_ai_analysis_task": {
+            "rate_limit": int(os.getenv("AI_TASK_RATE_LIMIT", "6")),
+            "time_limit": int(os.getenv("AI_TIMEOUT_SECONDS", "120")),
+            "soft_time_limit": int(os.getenv("AI_SOFT_TIMEOUT_SECONDS", "100")),
+            "max_retries": int(os.getenv("AI_MAX_RETRIES", "2")),
+        },
+        "app.workers.report_tasks.generate_report_task": {
+            "rate_limit": int(os.getenv("REPORT_TASK_RATE_LIMIT", "10")),
+            "time_limit": int(os.getenv("REPORT_TIMEOUT_SECONDS", "900")),
+            "soft_time_limit": int(os.getenv("REPORT_SOFT_TIMEOUT_SECONDS", "850")),
+            "max_retries": int(os.getenv("REPORT_MAX_RETRIES", "1")),
         },
     },
     broker_connection_retry_on_startup=True,
@@ -78,6 +107,10 @@ app.conf.update(
             "task": "app.workers.intelligence_tasks.sync_nvd_task",
             "schedule": 43200.0,  # Every 12 hours
             "kwargs": {"incremental": True},
+        },
+        "recover-stale-reports": {
+            "task": "app.workers.report_tasks.recover_stale_reports_task",
+            "schedule": 1800.0,  # Every 30 minutes
         },
     },
 )

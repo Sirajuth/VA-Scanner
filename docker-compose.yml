@@ -62,6 +62,13 @@ services:
       - NMAP_MAX_CIDR_HOSTS=${NMAP_MAX_CIDR_HOSTS:-512}
       - NMAP_MAX_CIDR_HOSTS_IPV6=${NMAP_MAX_CIDR_HOSTS_IPV6:-256}
       - NVD_API_KEY=${NVD_API_KEY:-}
+      - AI_MODE=${AI_MODE:-disabled}
+      - AI_SECRET_KEY=${AI_SECRET_KEY:-}
+      - AI_ADMIN_TOKEN=${AI_ADMIN_TOKEN:-}
+      - AI_CLOUD_ENABLED=${AI_CLOUD_ENABLED:-false}
+      - AI_CLOUD_APPROVED=${AI_CLOUD_APPROVED:-false}
+      - AI_MCP_ENABLED=${AI_MCP_ENABLED:-false}
+      - AI_MAX_ACTIVE_JOBS=${AI_MAX_ACTIVE_JOBS:-2}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:
@@ -71,7 +78,10 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
-      - scanner_artifacts:/app/artifacts:ro
+      # Read-write: the reporting subsystem (Phase 9) stores generated report
+      # files under /app/artifacts/reports. Scanner binaries still live only in
+      # the worker image; the backend never executes scanners.
+      - scanner_artifacts:/app/artifacts
     deploy:
       resources:
         limits:
@@ -113,7 +123,7 @@ services:
     container_name: va_celery_worker
     command: >
       sh -c "celery -A app.workers.celery_app.app worker --beat --loglevel=info
-      --concurrency=2 --queues=scans,intelligence --hostname=worker-%h
+      --concurrency=2 --queues=scans,intelligence,ai --hostname=worker-%h
       --max-tasks-per-child=100 --prefetch-multiplier=1 --time-limit=3600
       --soft-time-limit=3500 --without-gossip --without-mingle
       --schedule=/tmp/celerybeat-schedule"
@@ -152,6 +162,15 @@ services:
       - ZAP_API_KEY=${ZAP_API_KEY:-}
       - ZAP_PINNED_VERSION=${ZAP_PINNED_VERSION:-2.14.0}
       - NVD_API_KEY=${NVD_API_KEY:-}
+      - AI_MODE=${AI_MODE:-disabled}
+      - AI_SECRET_KEY=${AI_SECRET_KEY:-}
+      - AI_CLOUD_ENABLED=${AI_CLOUD_ENABLED:-false}
+      - AI_CLOUD_APPROVED=${AI_CLOUD_APPROVED:-false}
+      - AI_MCP_ENABLED=${AI_MCP_ENABLED:-false}
+      - AI_WORKER_CONCURRENCY=${AI_WORKER_CONCURRENCY:-1}
+      - AI_MAX_ACTIVE_JOBS=${AI_MAX_ACTIVE_JOBS:-2}
+      - AI_TASK_RATE_LIMIT=${AI_TASK_RATE_LIMIT:-6}
+      - AI_TIMEOUT_SECONDS=${AI_TIMEOUT_SECONDS:-60}
     depends_on:
       postgres:
         condition: service_healthy
@@ -184,6 +203,69 @@ services:
         limits:
           memory: 1g
           cpus: "2.0"
+        reservations:
+          memory: 256m
+
+  # ---------------------------------------------------------------------------
+  # Dedicated report generation worker (Phase 9). Uses the minimal `base`
+  # image (no scanner binaries) and a low concurrency (1) so PDF/DOCX/CSV/XLSX
+  # rendering never consumes scanner worker slots or starves the 8 GB host.
+  # Isolated on the `reports` queue; mounted read-write on the artifact volume
+  # so it can store generated report files under /app/artifacts/reports.
+  # ---------------------------------------------------------------------------
+  report_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: base
+    container_name: va_report_worker
+    command: >
+      sh -c "celery -A app.workers.celery_app.app worker --loglevel=info
+      --concurrency=${REPORT_WORKER_CONCURRENCY:-1} --queues=reports
+      --hostname=report-%h --max-tasks-per-child=50 --prefetch-multiplier=1
+      --time-limit=${REPORT_TIMEOUT_SECONDS:-900}
+      --soft-time-limit=${REPORT_SOFT_TIMEOUT_SECONDS:-850}
+      --without-gossip --without-mingle"
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg2://va_scanner:va_scanner_dev@postgres:5432/va_scanner}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-me}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - ARTIFACT_DIR=/app/artifacts
+      - REPORT_STORAGE_SUBDIR=${REPORT_STORAGE_SUBDIR:-reports}
+      - REPORT_MAX_FINDINGS=${REPORT_MAX_FINDINGS:-2000}
+      - REPORT_WORKER_CONCURRENCY=${REPORT_WORKER_CONCURRENCY:-1}
+      - REPORT_TIMEOUT_SECONDS=${REPORT_TIMEOUT_SECONDS:-900}
+      - REPORT_SOFT_TIMEOUT_SECONDS=${REPORT_SOFT_TIMEOUT_SECONDS:-850}
+      - REPORT_MAX_RETRIES=${REPORT_MAX_RETRIES:-1}
+      - AI_MODE=${AI_MODE:-disabled}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+      - scanner_artifacts:/app/artifacts
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app.app status --timeout=10 2>/dev/null | grep -q report || pgrep -f 'celery.*queues=reports' >/dev/null || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+          cpus: "1.0"
         reservations:
           memory: 256m
 

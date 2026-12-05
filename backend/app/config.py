@@ -119,6 +119,72 @@ class Settings(BaseSettings):
     KEV_SYNC_ENABLED: bool = True
     EPSS_SYNC_ENABLED: bool = True
 
+    # --- Optional AI integration (Phase 8) ---
+    # AI is DISABLED by default. These values only provide bootstrap defaults;
+    # runtime mode/approval/policy are enforced from the database by the API.
+    AI_MODE: str = "disabled"  # disabled | local | cloud
+    AI_ENABLED: bool = False
+    # Cloud data processing must be explicitly approved by an administrator.
+    # An API key being configured does NOT constitute approval.
+    AI_CLOUD_APPROVED: bool = False
+    AI_CLOUD_ENABLED: bool = False
+    AI_MCP_ENABLED: bool = False
+    # Secret used to encrypt provider credentials at rest. Change the default.
+    AI_SECRET_KEY: str = ""
+    # Shared admin token required to mutate AI settings, approve cloud
+    # processing or change data-sharing policy. Mutations fail closed when the
+    # platform has no runtime user-auth boundary and this token is unset.
+    AI_ADMIN_TOKEN: str = ""
+    # Local / private inference defaults (no cloud fallback ever occurs).
+    AI_LOCAL_PROVIDER: str = "ollama"  # ollama | vllm | openai_compatible
+    AI_LOCAL_BASE_URL: str = "http://127.0.0.1:11434"
+    AI_LOCAL_MODEL: str = ""
+    AI_LOCAL_API_KEY: str = ""  # optional, only if the private endpoint requires auth
+    AI_LOCAL_INFERENCE_TYPE: str = "same_machine"  # same_machine | remote_private
+    AI_LOCAL_VERIFY_TLS: bool = True
+    # Cloud provider defaults.
+    AI_CLOUD_PROVIDER: str = "openrouter"  # openrouter | groq | cloudflare | openai_compatible
+    AI_CLOUD_BASE_URL: str = ""
+    AI_CLOUD_MODEL: str = ""
+    AI_CLOUD_API_KEY: str = ""
+    AI_CLOUD_VERIFY_TLS: bool = True
+    # Shared request / token bounds.
+    AI_TIMEOUT_SECONDS: int = 60
+    AI_CONNECT_TIMEOUT_SECONDS: int = 10
+    AI_MAX_CONTEXT_TOKENS: int = 8000
+    AI_MAX_OUTPUT_TOKENS: int = 1200
+    # Independent AI task concurrency (separate from scanner queue).
+    AI_WORKER_CONCURRENCY: int = 1
+    AI_MAX_ACTIVE_JOBS: int = 2
+    AI_TASK_RATE_LIMIT: int = 6
+    AI_MAX_RETRIES: int = 2
+    # MCP tool response bounds.
+    AI_MCP_MAX_RESULTS: int = 50
+
+    # --- Reporting (Phase 9) ---
+    # Generated reports live under the shared artifact volume, isolated in a
+    # dedicated subtree so they never mix with raw scanner artifacts.
+    REPORT_STORAGE_SUBDIR: str = "reports"
+    # Hard ceiling on findings captured per immutable report snapshot.
+    REPORT_MAX_FINDINGS: int = 2000
+    # Bound the size of a single finding's stored text fields in the snapshot.
+    REPORT_MAX_FINDING_TEXT_CHARS: int = 8000
+    # Maximum bytes for the generated snapshot document.
+    REPORT_MAX_SNAPSHOT_BYTES: int = 32 * 1024 * 1024  # 32 MB
+    # Maximum bytes for any single generated artifact.
+    REPORT_MAX_ARTIFACT_BYTES: int = 64 * 1024 * 1024  # 64 MB
+    # Number of findings included in the bounded read-only preview.
+    REPORT_PREVIEW_FINDINGS: int = 25
+    # Report worker concurrency (low; single node, 8 GB RAM).
+    REPORT_WORKER_CONCURRENCY: int = 1
+    # Retention window for completed report artifacts (days); None = forever.
+    REPORT_RETENTION_DAYS: Optional[int] = None
+    # Timeouts for report rendering tasks.
+    REPORT_TIMEOUT_SECONDS: int = 900
+    REPORT_SOFT_TIMEOUT_SECONDS: int = 850
+    REPORT_TASK_RATE_LIMIT: int = 10
+    REPORT_MAX_RETRIES: int = 1
+
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]
 

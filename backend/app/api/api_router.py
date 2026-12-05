@@ -12,6 +12,9 @@ from app.api.nuclei import router as nuclei_router
 from app.api.zap import router as zap_router
 from app.api.health import router as health_router
 from app.api.intelligence import router as intelligence_router
+from app.api.ai import router as ai_router
+from app.api.mcp import router as mcp_router
+from app.api.reports import router as reports_router
 
 api_router = APIRouter()
 
@@ -25,3 +28,6 @@ api_router.include_router(nuclei_router)
 api_router.include_router(zap_router)
 api_router.include_router(findings_router)
 api_router.include_router(intelligence_router)
+api_router.include_router(ai_router)
+api_router.include_router(mcp_router)
+api_router.include_router(reports_router)

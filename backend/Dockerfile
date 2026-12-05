@@ -95,4 +95,4 @@ RUN test -x /usr/bin/nmap && test -d /usr/share/nmap/scripts \
     && test -x /usr/local/bin/nuclei \
     && test -d /opt/nuclei-templates/http
 
-CMD ["sh", "-c", "celery -A app.workers.celery_app.app worker --beat --loglevel=info --concurrency=2 --queues=scans --hostname=worker-%h --max-tasks-per-child=100 --prefetch-multiplier=1 --time-limit=3600 --soft-time-limit=3500 --without-gossip --without-mingle --schedule=/tmp/celerybeat-schedule"]
+CMD ["sh", "-c", "celery -A app.workers.celery_app.app worker --beat --loglevel=info --concurrency=2 --queues=scans,intelligence,ai --hostname=worker-%h --max-tasks-per-child=100 --prefetch-multiplier=1 --time-limit=3600 --soft-time-limit=3500 --without-gossip --without-mingle --schedule=/tmp/celerybeat-schedule"]

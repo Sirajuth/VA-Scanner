@@ -358,4 +358,106 @@ export const api = {
       },
       syncDetails: (syncId: string) => request<any>(`/api/v1/intelligence/sync/${syncId}`),
     },
+
+    // --- Optional AI integration (Phase 8) ---
+    ai: {
+      config: () => request<any>("/api/v1/ai/config"),
+      providers: () =>
+        request<{ providers: Array<{ provider: string; is_cloud: boolean; capabilities: any }> }>(
+          "/api/v1/ai/providers"
+        ),
+      setMode: (mode: string, adminToken: string) =>
+        request<any>("/api/v1/ai/config/mode", {
+          method: "PUT",
+          headers: { "X-AI-Admin-Token": adminToken },
+          body: JSON.stringify({ mode }),
+        }),
+      setLocalProvider: (body: any, adminToken: string) =>
+        request<any>("/api/v1/ai/config/local", {
+          method: "PUT",
+          headers: { "X-AI-Admin-Token": adminToken },
+          body: JSON.stringify(body),
+        }),
+      setCloudProvider: (body: any, adminToken: string) =>
+        request<any>("/api/v1/ai/config/cloud", {
+          method: "PUT",
+          headers: { "X-AI-Admin-Token": adminToken },
+          body: JSON.stringify(body),
+        }),
+      setCloudApproval: (body: any, adminToken: string) =>
+        request<any>("/api/v1/ai/config/cloud/approval", {
+          method: "PUT",
+          headers: { "X-AI-Admin-Token": adminToken },
+          body: JSON.stringify(body),
+        }),
+      setDataPolicy: (body: any, adminToken: string) =>
+        request<any>("/api/v1/ai/config/cloud/policy", {
+          method: "PUT",
+          headers: { "X-AI-Admin-Token": adminToken },
+          body: JSON.stringify(body),
+        }),
+      setMcp: (mcpEnabled: boolean, adminToken: string) =>
+        request<any>("/api/v1/ai/config/mcp", {
+          method: "PUT",
+          headers: { "X-AI-Admin-Token": adminToken },
+          body: JSON.stringify({ mcp_enabled: mcpEnabled }),
+        }),
+      testConnection: (mode: "local" | "cloud", adminToken: string) =>
+        request<any>(`/api/v1/ai/config/test?mode=${mode}`, {
+          method: "POST",
+          headers: { "X-AI-Admin-Token": adminToken },
+        }),
+      analyze: (body: { analysis_type: string; finding_id?: string; campaign_id?: string }) =>
+        request<any>("/api/v1/ai/analyze", { method: "POST", body: JSON.stringify(body) }),
+      job: (jobId: string) => request<any>(`/api/v1/ai/jobs/${jobId}`),
+      jobResult: (jobId: string) => request<any>(`/api/v1/ai/jobs/${jobId}/result`),
+      audit: (limit = 50) => request<any[]>(`/api/v1/ai/audit?limit=${limit}`),
+    },
+
+    // --- MCP (Phase 8) ---
+    mcp: {
+      tools: () => request<any>("/api/v1/mcp/tools"),
+      invoke: (tool: string, args: Record<string, any>) =>
+        request<any>("/api/v1/mcp/invoke", {
+          method: "POST",
+          body: JSON.stringify({ tool, arguments: args }),
+        }),
+    },
+
+    // --- Reporting (Phase 9) ---
+    reports: {
+      dashboard: () =>
+        request<{ total: number; queued: number; processing: number; completed: number; failed: number; cancelled: number }>(
+          "/api/v1/reports/dashboard"
+        ),
+      list: (params?: {
+        campaign_id?: string; report_type?: string; status?: string;
+        page?: number; per_page?: number;
+      }) => {
+        const qs = new URLSearchParams(params as Record<string, string>).toString()
+        return request<{ items: any[]; meta: { total: number; page: number; per_page: number; pages: number } }>(
+          `/api/v1/reports${qs ? "?" + qs : ""}`
+        )
+      },
+      get: (id: string) => request<any>(`/api/v1/reports/${id}`),
+      create: (body: {
+        campaign_id?: string; report_type: string; formats: string[];
+        filters?: Record<string, any>; title?: string;
+      }) =>
+        request<any>("/api/v1/reports", { method: "POST", body: JSON.stringify(body) }),
+      cancel: (id: string) =>
+        request<any>(`/api/v1/reports/${id}/cancel`, { method: "POST" }),
+      retry: (id: string) =>
+        request<any>(`/api/v1/reports/${id}/retry`, { method: "POST" }),
+      preview: (id: string) => request<any>(`/api/v1/reports/${id}/preview`),
+      snapshot: (id: string) => request<any>(`/api/v1/reports/${id}/snapshot`),
+      formats: () => request<{ formats: Array<{ format: string; content_type: string; description: string }> }>(
+        "/api/v1/reports/formats"
+      ),
+      templates: () => request<{ templates: Array<{ type: string; label: string; description: string }> }>(
+        "/api/v1/reports/templates"
+      ),
+      downloadUrl: (id: string, format: string) =>
+        `${API_URL}/api/v1/reports/${id}/download/${format}`,
+    },
 }
