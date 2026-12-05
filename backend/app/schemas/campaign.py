@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.campaign import AssessmentType, CampaignStatus
 from app.schemas.target import CampaignTargetResponse
+from app.services.validators import canonical_target_key
 
 MAX_TARGETS_PER_CAMPAIGN = 1000
 
@@ -76,9 +77,16 @@ class CampaignCreate(BaseModel):
     @field_validator("targets")
     @classmethod
     def reject_duplicate_inline_targets(cls, values: list[CampaignTargetIn]):
-        seen: set[tuple[str, str]] = set()
+        """Reject inline targets that map to the same database key.
+
+        Duplicate detection must mirror the database uniqueness constraint
+        ``(campaign_id, lower(trim(target)))`` so that it is independent of
+        the human-readable target title.
+        """
+
+        seen: set[str] = set()
         for item in values:
-            key = (item.target.strip().lower(), item.title.strip().lower())
+            key = canonical_target_key(item.target)
             if key in seen:
                 raise ValueError(f"duplicate target: {item.target}")
             seen.add(key)

@@ -12,6 +12,17 @@ from urllib.parse import urlsplit
 
 MAX_TARGET_LENGTH = 1024
 
+
+def canonical_target_key(value: str) -> str:
+    """Return the canonical key used for campaign-target uniqueness.
+
+    ``uq_campaign_targets_campaign_target`` enforces uniqueness on
+    ``(campaign_id, lower(trim(target)))``; all duplicate detection must use
+    exactly that canonicalization.
+    """
+
+    return (value or "").strip().lower()
+
 _HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _IPV4_SHAPE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
@@ -134,6 +145,11 @@ def validate_target_info(value: str, asset_type: str) -> tuple[bool, str]:
         "web_application": {"url", "hostname", "ip"},
         "domain": {"hostname"},
         "ip_range": {"ip", "cidr"},
+        # Campaign assessment types reuse asset-type semantics of the targets
+        # they collect: host_network campaigns take host/network targets, and
+        # combined campaigns additionally accept web application targets.
+        "host_network": {"hostname", "ip", "cidr"},
+        "combined": {"url", "hostname", "ip", "cidr"},
     }
     allowed = allowed_types.get(asset_type, set())
     if kind not in allowed:

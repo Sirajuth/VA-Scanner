@@ -174,6 +174,10 @@ def upsert_nuclei_finding(
 
     now = utcnow()
     evidence = (data.get("evidence") or "")[:MAX_STORED_EVIDENCE_CHARS]
+    # The Finding.severity column is a Postgres enum whose canonical value for
+    # the lowest tier is "informational". Nuclei emits "info"; map it here at
+    # the persistence boundary so stored severities always match the enum.
+    severity = "informational" if data.get("severity") == "info" else data.get("severity")
     existing = db.scalar(
         select(Finding).where(
             Finding.campaign_target_id == job.campaign_target_id,
@@ -183,7 +187,7 @@ def upsert_nuclei_finding(
     )
     if existing is not None:
         existing.last_detected = now
-        existing.severity = data["severity"]
+        existing.severity = severity
         existing.evidence = evidence
         existing.description = data.get("description") or existing.description
         existing.title = data.get("title") or existing.title
@@ -205,7 +209,7 @@ def upsert_nuclei_finding(
         asset_id=asset_id,
         title=data.get("title") or "Nuclei finding",
         description=data.get("description"),
-        severity=data["severity"],
+        severity=severity,
         cvss_score=data.get("cvss_score"),
         cve_id=data.get("cve_id"),
         cwe_id=data.get("cwe_id"),

@@ -5,9 +5,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.errors import api_error, not_found
+from app.api.errors import api_error, conflict, not_found
 from app.db.session import get_db
 from app.models.campaign import CampaignTarget, AssessmentCampaign
 from app.models.asset import Asset
@@ -21,7 +22,7 @@ from app.schemas.campaign import (
     CampaignUpdate,
 )
 from app.schemas.common import PaginatedResponse
-from app.services.validators import validate_target_info
+from app.services.validators import canonical_target_key, validate_target_info
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 
@@ -90,25 +91,30 @@ def _create_inline_targets(
 ) -> list[CampaignTarget]:
     """Persist campaign targets supplied inline at creation time."""
 
-    existing = set()
     targets: list[CampaignTarget] = []
+    seen: set[str] = set()
     for entry in entries:
         if entry.asset_id is not None:
             asset = db.get(Asset, entry.asset_id)
             if asset is None:
                 raise api_error(404, f"Asset {entry.asset_id} not found")
-            if asset.identifier in existing:
+            key = canonical_target_key(asset.identifier)
+            if key in seen:
                 raise api_error(
                     409,
                     f"Asset {asset.identifier} is already in the payload",
                 )
-            existing.add(asset.identifier)
+            seen.add(key)
             title = entry.title
             target = asset.identifier
         else:
             ok, message = validate_target_info(entry.target, campaign.assessment_type)
             if not ok:
                 raise api_error(422, message)
+            key = canonical_target_key(entry.target)
+            if key in seen:
+                raise api_error(422, f"Duplicate target: {entry.target}")
+            seen.add(key)
             title = entry.title
             target = entry.target
 
@@ -127,20 +133,35 @@ def _create_inline_targets(
     return targets
 
 
+def _rollback_quietly(db: Session) -> None:
+    """Discard the failed transaction without leaking driver details."""
+
+    try:
+        db.rollback()
+    except Exception:  # noqa: BLE001 - rollback is best effort
+        pass
+
+
 @router.post("", response_model=CampaignResponse, status_code=status.HTTP_201_CREATED)
 def create_campaign(payload: CampaignCreate, db: Session = Depends(get_db)) -> CampaignResponse:
     """Create a campaign, optionally with inline targets."""
 
-    campaign = AssessmentCampaign(
-        name=payload.name.strip(),
-        description=payload.description,
-        assessment_type=payload.assessment_type,
-    )
-    db.add(campaign)
-    db.flush()
-    if payload.targets:
-        _create_inline_targets(db, campaign, payload.targets)
-    db.commit()
+    try:
+        campaign = AssessmentCampaign(
+            name=payload.name.strip(),
+            description=payload.description,
+            assessment_type=payload.assessment_type,
+        )
+        db.add(campaign)
+        db.flush()
+        if payload.targets:
+            _create_inline_targets(db, campaign, payload.targets)
+        db.commit()
+    except IntegrityError as exc:
+        # The unique index on (campaign_id, lower(trim(target))) is the last line
+        # of defence against a duplicate; never surface driver/SQL details for it.
+        _rollback_quietly(db)
+        raise conflict("A duplicate target is already associated with this campaign") from exc
     db.refresh(campaign)
     return _serialize_campaign(campaign)
 
