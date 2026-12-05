@@ -8,13 +8,34 @@ Self-hosted Vulnerability Assessment Platform inspired by professional tools suc
 - **Backend:** Python, FastAPI, SQLAlchemy 2.0, Pydantic, Alembic
 - **Database:** PostgreSQL 15
 - **Queue/Broker:** Redis 7 + Celery
-- **Scanner Integrations:** Nmap/NSE (Phase 4), Nuclei (Phase 5). Planned: OWASP ZAP, testssl.sh
+- **Scanner Integrations:** Nmap/NSE (Phase 4), Nuclei (Phase 5), OWASP ZAP (Phase 6).
+- **Intelligence:** NVD, CWE, CISA KEV, FIRST EPSS (Phase 7).
+- **AI/MCP:** Optional, disabled by default (Phase 8).
+- **Reporting:** PDF, DOCX, CSV, XLSX (Phase 9).
 
 ## Hardware Target
 
 8 CPU cores, 8 GB RAM, no GPU — single server deployed via Docker Compose on Windows/WSL2.
 
 Resource limits are configured conservatively (2 GB backend, 512 MB Redis, 1 GB frontend, 768 MB report worker) and scanner worker concurrency starts at 1.
+
+## Hardening & Release (Phase 10)
+
+The platform implements a **JWT bearer authentication + role-based access control** boundary (admin / operator / viewer), an environment-driven administrator bootstrap (no hardcoded credentials), login rate limiting, security HTTP headers, and production doc gating.
+
+- **Auth:** `AUTH_ENABLED=true` is **required in production**. Tokens are short-lived JWTs held in client memory (never `localStorage`). Reads require `viewer`; mutations require `operator`; AI/MCP/user administration requires `admin`.
+- **Passwords:** bcrypt (72-byte inputs SHA-256 pre-hashed). The legacy `passlib[bcrypt]` dependency was incompatible with `bcrypt>=5` and has been replaced.
+- **Docs:** `/docs`, `/redoc`, `/openapi.json` are disabled when `ENVIRONMENT=production`.
+- **Backup/restore:** `scripts/backup.sh`, `scripts/verify_backup.sh`, `scripts/restore.sh` (checksummed manifest; restore drills into a disposable database).
+
+Documentation:
+
+- [Security model](docs/SECURITY.md) · [Security audit](docs/SECURITY_AUDIT_PHASE10.md)
+- [Deployment](docs/DEPLOYMENT.md) · [Backup & restore](docs/BACKUP_RESTORE.md)
+- [Operations runbook](docs/OPERATIONS_RUNBOOK.md) · [Release checklist](docs/RELEASE_CHECKLIST.md)
+- [Resource benchmark](docs/RESOURCE_BENCHMARK_PHASE10.md)
+
+**Production minimum env:** `ENVIRONMENT=production`, `DEBUG=false`, `AUTH_ENABLED=true`, unique `SECRET_KEY`, strong `POSTGRES_PASSWORD`, generated `ZAP_API_KEY` / `AI_ADMIN_TOKEN` / `AI_SECRET_KEY`, and `postgres`/`redis` ports **not** published to the host.
 
 ## Reporting (Phase 9)
 

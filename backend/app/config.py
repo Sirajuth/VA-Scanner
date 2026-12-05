@@ -188,6 +188,26 @@ class Settings(BaseSettings):
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]
 
+    # --- Authentication & authorization (Phase 10) ---
+    # AUTH_ENABLED=false preserves the pre-Phase-10 open-access behavior for
+    # local development / existing test suites. Production MUST set
+    # AUTH_ENABLED=true (the deployment entrypoint defaults it to true).
+    AUTH_ENABLED: bool = False
+    # Roles: admin | operator | viewer. JWT bearer tokens.
+    AUTH_JWT_ALGORITHM: str = "HS256"
+    AUTH_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    # Optional refresh window (minutes). 0 disables refresh tokens.
+    AUTH_REFRESH_TOKEN_EXPIRE_MINUTES: int = 0
+    # Bootstrap: creates the initial Administrator from env on first startup.
+    # No hardcoded credentials: the password MUST be supplied via
+    # VA_ADMIN_INITIAL_PASSWORD (or an auto-generated one is printed once).
+    AUTH_BOOTSTRAP_ADMIN_EMAIL: str = "admin@va-scanner.local"
+    AUTH_BOOTSTRAP_ADMIN_PASSWORD: str = ""
+    # Login brute-force protection (in-process, fail-closed).
+    AUTH_LOGIN_MAX_ATTEMPTS: int = 10
+    AUTH_LOGIN_WINDOW_SECONDS: int = 300
+    AUTH_LOGIN_LOCKOUT_SECONDS: int = 900
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 

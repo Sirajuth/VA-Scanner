@@ -2,18 +2,44 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
 
 export const API_BASE_URL = API_URL
 
+// --- Bearer token handling (Phase 10 auth) ----------------------------------
+// The JWT is held in memory ONLY. It is deliberately NOT persisted to
+// localStorage/sessionStorage so that an XSS cannot steal a long-lived token.
+// On reload the user re-authenticates (or uses the refresh flow if enabled).
+let _accessToken: string | null = null
+let _onUnauthorized: (() => void) | null = null
+
+export function setAccessToken(token: string | null) {
+  _accessToken = token
+}
+
+export function getAccessToken(): string | null {
+  return _accessToken
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  _onUnauthorized = handler
+}
+
 export async function request<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(options.headers as Record<string, string> | undefined),
+  }
+  if (_accessToken) {
+    headers["Authorization"] = `Bearer ${_accessToken}`
+  }
   const res = await fetch(`${API_URL}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
+    headers,
     ...options,
   })
   if (!res.ok) {
+    if (res.status === 401 && _onUnauthorized) {
+      _onUnauthorized()
+    }
     throw new Error(`API error ${res.status}: ${await res.text()}`)
   }
   return res.json()
@@ -459,5 +485,29 @@ export const api = {
       ),
       downloadUrl: (id: string, format: string) =>
         `${API_URL}/api/v1/reports/${id}/download/${format}`,
+    },
+
+    // --- Authentication (Phase 10) ---
+    auth: {
+      login: async (email: string, password: string) => {
+        const data = await request<{
+          access_token: string; token_type: string; role: string; email: string;
+          refresh_token: string | null;
+        }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password }) })
+        setAccessToken(data.access_token)
+        return data
+      },
+      logout: () => {
+        setAccessToken(null)
+        try { request("/api/v1/auth/logout", { method: "POST" }).catch(() => {}) } catch {}
+      },
+      me: () => request<{ id: string; email: string; role: string; is_active: boolean }>("/api/v1/auth/me"),
+      changePassword: (current_password: string, new_password: string) =>
+        request<{ status: string }>("/api/v1/auth/change-password", {
+          method: "POST", body: JSON.stringify({ current_password, new_password }),
+        }),
+      users: () => request<Array<{ id: string; email: string; role: string; is_active: boolean }>>("/api/v1/auth/users"),
+      createUser: (body: { email: string; password: string; role: string; full_name?: string }) =>
+        request<any>("/api/v1/auth/users", { method: "POST", body: JSON.stringify(body) }),
     },
 }
