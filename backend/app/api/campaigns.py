@@ -4,7 +4,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -12,6 +12,7 @@ from app.api.errors import api_error, conflict, not_found
 from app.db.session import get_db
 from app.models.campaign import CampaignTarget, AssessmentCampaign
 from app.models.asset import Asset
+from app.models.scan import ScanJob
 from app.schemas.asset import ASSET_TYPES
 from app.schemas.campaign import (
     CampaignCreate,
@@ -305,7 +306,12 @@ def delete_campaign(campaign_id: UUID, db: Session = Depends(get_db)) -> None:
     """Delete a campaign that is not actively executing.
 
     Campaigns in 'running' or 'completed' state are protected to preserve
-    assessment history; cancelled, failed and draft campaigns may be removed.
+    assessment history. Cancelled, failed and draft campaigns may be removed,
+    together with their dependent scan jobs. Findings are preserved: the
+    database detaches them (SET NULL on scan_job_id / campaign_target_id) so
+    historical evidence is never lost. Scan jobs are deleted *before* their
+    campaign targets so the ``scan_jobs.campaign_target_id`` NOT NULL constraint
+    is never violated (this was the root cause of campaign-delete failures).
     """
 
     campaign = db.get(AssessmentCampaign, campaign_id)
@@ -316,6 +322,37 @@ def delete_campaign(campaign_id: UUID, db: Session = Depends(get_db)) -> None:
             409,
             f"Campaign in '{campaign.status}' state cannot be deleted",
         )
-    db.delete(campaign)
-    db.commit()
+
+    target_ids = [t.id for t in campaign.targets]
+    try:
+        active_jobs = 0
+        if target_ids:
+            active_jobs = int(
+                db.scalar(
+                    select(func.count(ScanJob.id)).where(
+                        ScanJob.campaign_target_id.in_(target_ids),
+                        ScanJob.status.in_(["pending", "queued", "running"]),
+                    )
+                )
+                or 0
+            )
+        if active_jobs:
+            raise api_error(
+                409,
+                "This campaign still has pending or running scans. Cancel them before deleting the campaign.",
+            )
+        if target_ids:
+            # Delete child scan jobs first (their findings are detached, not
+            # deleted, by the DB foreign keys), then the campaign (targets cascade).
+            db.execute(
+                delete(ScanJob).where(ScanJob.campaign_target_id.in_(target_ids))
+            )
+            db.flush()
+        db.delete(campaign)
+        db.commit()
+    except IntegrityError as exc:  # pragma: no cover - defensive
+        db.rollback()
+        raise conflict(
+            "This campaign cannot be deleted because related records still reference it."
+        ) from exc
     return None

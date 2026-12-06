@@ -87,25 +87,15 @@ def nmap_health(db: Session = Depends(get_db)) -> dict:
     """Report Nmap availability inside the scanner execution environment.
 
     The API image intentionally ships without scanner binaries, so the accurate
-    signal comes from the Celery worker that actually executes Nmap. Falls back to
-    a graceful degraded response if the worker cannot be reached.
+    signal comes from the Celery worker that actually executes Nmap. Probes run on
+    the dedicated ``control`` queue (bounded) and fall back to a sanitized
+    ``unknown`` status if the worker cannot be reached -- a busy scans queue must
+    never make Nmap look unavailable.
     """
 
-    try:
-        from app.workers.celery_app import app as celery_app
-        from app.workers.scan_tasks import nmap_health_probe
+    from app.services.scanner_health import probe_scanner_health
 
-        result = celery_app.send_task(
-            "app.workers.scan_tasks.nmap_health_probe", queue="scans"
-        ).get(timeout=15)
-        return result
-    except Exception as exc:  # pragma: no cover - broker/worker unavailable
-        return {
-            "ok": False,
-            "message": f"Scanner worker unreachable: {exc}",
-            "version": None,
-            "details": {},
-        }
+    return probe_scanner_health("app.workers.scan_tasks.nmap_health_probe")
 
 
 @router.get("/profiles", response_model=NmapProfilesResponse)

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react"
 import Link from "next/link"
 import { api } from "@/app/api"
 import DashboardShell from "@/components/DashboardShell"
+import BackButton from "@/components/BackButton"
 
 type Report = {
   id: string
@@ -143,6 +144,7 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
         <div className="rounded-lg border border-gray-200 bg-white p-8 text-center text-gray-500">Report not found.</div>
       ) : (
         <div className="space-y-6">
+          <BackButton fallbackHref="/reports" />
           {/* Metadata */}
           <div className="rounded-lg border border-gray-200 bg-white p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">

@@ -1,8 +1,11 @@
 "use client"
 
+import Link from "next/link"
 import { useEffect, useState, useCallback } from "react"
 import DashboardShell from "@/components/DashboardShell"
-import { api } from "@/app/api"
+import Modal from "@/components/Modal"
+import { useToast } from "@/components/Toast"
+import { api, getErrorMessage } from "@/app/api"
 
 type QueueStats = {
   total: number; pending: number; queued: number; running: number;
@@ -14,6 +17,9 @@ type ScanJob = {
   id: string
   campaign_target_id: string
   scanner_type: string
+  scanner_label?: string | null
+  display_name?: string | null
+  target?: string | null
   status: string
   celery_task_id: string | null
   queued_at: string | null
@@ -66,12 +72,17 @@ function formatDate(iso: string | null): string {
 }
 
 export default function QueuePage() {
+  const toast = useToast()
   const [stats, setStats] = useState<QueueStats | null>(null)
   const [jobs, setJobs] = useState<ScanJob[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [statusFilter, setStatusFilter] = useState("")
   const [polling, setPolling] = useState(true)
+  // Pending destructive action awaiting confirmation.
+  const [confirm, setConfirm] = useState<{ kind: "cancel" | "delete"; id: string; name: string } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const [confirmError, setConfirmError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -82,8 +93,8 @@ export default function QueuePage() {
       setStats(s)
       setJobs(j)
       setError(null)
-    } catch (e: any) {
-      setError(e.message || "Failed to load queue")
+    } catch (e) {
+      setError(getErrorMessage(e, "Failed to load the scan queue."))
     } finally {
       setLoading(false)
     }
@@ -100,21 +111,41 @@ export default function QueuePage() {
     return () => clearInterval(interval)
   }, [polling, refresh])
 
-  const handleCancel = async (id: string) => {
+  const closeConfirm = () => {
+    setConfirm(null)
+    setConfirmError(null)
+    setConfirmBusy(false)
+  }
+
+  const handleConfirm = async () => {
+    if (!confirm) return
+    setConfirmBusy(true)
+    setConfirmError(null)
     try {
-      await api.scans.cancel(id)
-      refresh()
-    } catch (e: any) {
-      setError(e.message)
+      if (confirm.kind === "cancel") {
+        await api.scans.cancel(confirm.id)
+        toast.success("Cancellation requested. Running scans stop gracefully.")
+      } else {
+        await api.scans.delete(confirm.id)
+        toast.success("Job removed from the queue.")
+      }
+      closeConfirm()
+      await refresh()
+    } catch (e) {
+      const message = getErrorMessage(e, "The action could not be completed.")
+      // Surface the failure inside the dialog so the user can retry or dismiss.
+      setConfirmError(message)
+      setConfirmBusy(false)
     }
   }
 
   const handleRetry = async (id: string) => {
     try {
       await api.scans.retry(id)
+      toast.success("Retry scheduled.")
       refresh()
-    } catch (e: any) {
-      setError(e.message)
+    } catch (e) {
+      toast.error(getErrorMessage(e, "Could not schedule a retry."))
     }
   }
 
@@ -122,8 +153,8 @@ export default function QueuePage() {
     try {
       await api.scans.reconcile()
       refresh()
-    } catch (e: any) {
-      setError(e.message)
+    } catch (e) {
+      setError(getErrorMessage(e, "Could not reconcile the queue."))
     }
   }
 
@@ -188,60 +219,64 @@ export default function QueuePage() {
           No jobs in the queue.
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
-          <table className="w-full text-left">
+        <div className="w-full rounded-lg border border-gray-200 bg-white">
+          <table className="w-full table-fixed text-left">
             <thead className="bg-gray-50">
               <tr>
-                <Th>ID</Th>
-                <Th>Scanner</Th>
-                <Th>Status</Th>
-                <Th>Progress</Th>
-                <Th>Worker</Th>
-                <Th>Created</Th>
-                <Th>Duration</Th>
-                <Th>Retries</Th>
-                <Th>Actions</Th>
+                <Th className="w-[34%]">Job</Th>
+                <Th className="w-[12%]">Scanner</Th>
+                <Th className="w-[14%]">Status</Th>
+                <Th className="w-[18%]">Progress</Th>
+                <Th className="w-[12%]">Timing</Th>
+                <Th className="w-[10%] text-right">Actions</Th>
               </tr>
             </thead>
             <tbody>
               {jobs.map(j => (
-                <tr key={j.id} className="border-t border-gray-100">
-                  <Td>
-                    <span className="font-mono text-xs text-gray-600">
-                      {j.id.slice(0, 8)}…
+                <tr key={j.id} className="border-t border-gray-100 align-top">
+                  <Td className="min-w-0">
+                    <Link href={`/assessment/${j.id}`} title={j.display_name || j.id} className="block truncate text-xs font-medium text-blue-600 hover:underline">
+                      {j.display_name || j.id}
+                    </Link>
+                    <span className="block truncate font-mono text-[10px] text-gray-400" title={j.target || j.campaign_target_id}>
+                      {j.target || j.campaign_target_id.slice(0, 8)}
                     </span>
+                    {j.error_message && j.status === "failed" && (
+                      <span className="mt-0.5 block truncate text-[10px] text-red-600" title="Scan failed">
+                        Scan failed
+                      </span>
+                    )}
                   </Td>
-                  <Td>{j.scanner_type}</Td>
+                  <Td className="truncate text-xs">{j.scanner_label || j.scanner_type}</Td>
                   <Td>
                     <span className={`inline-block rounded px-2 py-0.5 text-xs font-medium ${STATUS_COLORS[j.status] || "bg-gray-100"}`}>
                       {j.status}
                     </span>
                   </Td>
-                  <Td>
-                    <span className="text-xs text-gray-600">{j.progress_state}</span>
+                  <Td className="truncate text-xs text-gray-600" title={`${j.progress_state} · ${j.worker_name || "no worker"}`}>
+                    {j.progress_state}
                   </Td>
-                  <Td>
-                    <span className="text-xs text-gray-600">{j.worker_name || "—"}</span>
+                  <Td className="truncate text-xs text-gray-600" title={`Created ${formatDate(j.created_at)}`}>
+                    {formatDuration(j.started_at, j.completed_at)}
+                    <span className="block text-[10px] text-gray-400">retry {j.retry_count}/{j.max_retries}</span>
                   </Td>
-                  <Td>
-                    <span className="text-xs text-gray-600">{formatDate(j.created_at)}</span>
-                  </Td>
-                  <Td>
-                    <span className="text-xs text-gray-600">{formatDuration(j.started_at, j.completed_at)}</span>
-                  </Td>
-                  <Td>
-                    <span className="text-xs text-gray-600">
-                      {j.retry_count}/{j.max_retries}
-                    </span>
-                  </Td>
-                  <Td>
-                    <div className="flex gap-1">
+                  <Td className="text-right">
+                    <div className="flex flex-wrap justify-end gap-1">
                       {(j.status === "queued" || j.status === "running") && (
                         <button
-                          onClick={() => handleCancel(j.id)}
+                          onClick={() => setConfirm({ kind: "cancel", id: j.id, name: j.display_name || j.target || j.id })}
                           className="rounded px-2 py-0.5 text-xs text-red-600 hover:bg-red-50"
                         >
                           Cancel
+                        </button>
+                      )}
+                      {/* Only non-running, non-terminal jobs can be deleted. */}
+                      {(j.status === "pending" || j.status === "queued" || j.status === "failed") && (
+                        <button
+                          onClick={() => setConfirm({ kind: "delete", id: j.id, name: j.display_name || j.target || j.id })}
+                          className="rounded px-2 py-0.5 text-xs text-gray-600 hover:bg-gray-100"
+                        >
+                          Delete
                         </button>
                       )}
                       {j.status === "failed" && j.retry_count < j.max_retries && (
@@ -260,6 +295,22 @@ export default function QueuePage() {
           </table>
         </div>
       )}
+
+      <Modal
+        open={confirm !== null}
+        title={confirm?.kind === "cancel" ? "Cancel this scan?" : "Delete this job?"}
+        description={
+          confirm?.kind === "cancel"
+            ? `"${confirm?.name}" will be stopped. Running scans are torn down gracefully and partial results are preserved. This cannot be undone.`
+            : `"${confirm?.name}" will be permanently removed from the queue and its job history deleted. This cannot be undone.`
+        }
+        confirmLabel={confirm?.kind === "cancel" ? "Cancel scan" : "Delete job"}
+        danger
+        busy={confirmBusy}
+        error={confirmError}
+        onConfirm={handleConfirm}
+        onClose={closeConfirm}
+      />
     </DashboardShell>
   )
 }
@@ -273,17 +324,17 @@ function StatCard({ label, value }: { label: string; value: number | string }) {
   )
 }
 
-function Th({ children }: { children: React.ReactNode }) {
+function Th({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return (
-    <th className="px-4 py-3 text-xs font-medium uppercase tracking-wide text-gray-500">
+    <th className={`px-3 py-3 text-xs font-medium uppercase tracking-wide text-gray-500 ${className}`}>
       {children}
     </th>
   )
 }
 
-function Td({ children }: { children: React.ReactNode }) {
+function Td({ children, className = "", title }: { children: React.ReactNode; className?: string; title?: string }) {
   return (
-    <td className="px-4 py-3">
+    <td className={`px-3 py-3 ${className}`} title={title}>
       {children}
     </td>
   )

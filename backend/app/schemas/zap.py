@@ -15,6 +15,8 @@ class ZapHealthResponse(BaseModel):
     message: str
     version: Optional[str] = None
     details: Dict[str, Any] = Field(default_factory=dict)
+    # Discrete UI state: available | unavailable | unknown.
+    status: Optional[str] = "unknown"
 
 
 class ZapVersionResponse(BaseModel):

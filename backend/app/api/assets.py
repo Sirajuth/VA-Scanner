@@ -5,9 +5,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.errors import api_error, not_found
+from app.api.errors import api_error, conflict, not_found
 from app.db.session import get_db
 from app.models.asset import Asset
 from app.schemas.asset import AssetCreate, AssetResponse, AssetUpdate
@@ -122,6 +123,12 @@ def delete_asset(asset_id: UUID, db: Session = Depends(get_db)) -> None:
     asset = db.get(Asset, asset_id)
     if asset is None:
         raise not_found("Asset")
-    db.delete(asset)
-    db.commit()
+    try:
+        db.delete(asset)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise conflict(
+            "This asset cannot be deleted because related records still reference it."
+        ) from exc
     return None

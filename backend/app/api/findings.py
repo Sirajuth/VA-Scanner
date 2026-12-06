@@ -31,6 +31,7 @@ def list_findings(
     severity: Optional[str] = Query(None, max_length=32),
     detection_source: Optional[str] = Query(None, max_length=64),
     cve_id: Optional[str] = Query(None, max_length=64),
+    verification_status: Optional[str] = Query(None, max_length=32),
     search: Optional[str] = Query(None, max_length=255),
 ) -> List[FindingResponse]:
     """List findings with filters."""
@@ -46,6 +47,8 @@ def list_findings(
         statement = statement.where(Finding.detection_source == detection_source)
     if cve_id:
         statement = statement.where(Finding.cve_id == cve_id)
+    if verification_status:
+        statement = statement.where(Finding.verification_status == verification_status)
     if search:
         pattern = f"%{search}%"
         statement = statement.where(

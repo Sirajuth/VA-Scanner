@@ -3,11 +3,15 @@
 import Link from "next/link"
 import { useCallback, useEffect, useState } from "react"
 import DashboardShell from "@/components/DashboardShell"
+import ScannerStatusBadge from "@/components/ScannerStatusBadge"
 import { api } from "@/app/api"
 
 type ScanJob = {
   id: string
   scanner_type: string
+  scanner_label?: string | null
+  display_name?: string | null
+  target?: string | null
   profile: string
   status: string
   progress_state: string
@@ -48,8 +52,8 @@ export default function ZapScansPage() {
       setHealth(healthResult)
       setCaps(capsResult)
       setError(null)
-    } catch (e: any) {
-      setError(e.message || "Failed to load ZAP scans")
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load ZAP scans.")
     } finally {
       setLoading(false)
     }
@@ -79,16 +83,7 @@ export default function ZapScansPage() {
         >
           New ZAP Scan
         </Link>
-        {health && (
-          <span
-            className={`rounded-md px-3 py-1.5 text-xs font-medium ${
-              health.ok ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
-            }`}
-          >
-            ZAP {health.version || "unknown"} ·{" "}
-            {health.ok ? "service ready" : health.message}
-          </span>
-        )}
+        <ScannerStatusBadge scannerLabel="ZAP" health={health} />
         {caps && (
           <span className="text-xs text-gray-500">
             {caps.version_matches_pinned ? "pinned ✓" : "version"} · AJAX{" "}
@@ -128,11 +123,12 @@ export default function ZapScansPage() {
                 <tr key={job.id} className="border-t border-gray-100 hover:bg-gray-50">
                   <Td>
                     <Link
-                      href={`/zap/${job.id}`}
-                      className="font-mono text-xs text-blue-600 hover:underline"
+                      href={`/assessment/${job.id}`}
+                      className="block max-w-xs truncate text-xs text-blue-600 hover:underline"
                     >
-                      {job.id}
+                      {job.display_name || job.id}
                     </Link>
+                    <span className="block font-mono text-[10px] text-gray-400">{job.target || "—"}</span>
                   </Td>
                   <Td>{job.profile}</Td>
                   <Td>
@@ -146,9 +142,9 @@ export default function ZapScansPage() {
                     {job.error_message && job.status === "failed" && (
                       <div
                         className="mt-1 max-w-xs truncate text-xs text-red-600"
-                        title={job.error_message}
+                        title="Scan failed"
                       >
-                        {job.error_message}
+                        Scan failed
                       </div>
                     )}
                   </Td>

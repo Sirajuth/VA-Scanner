@@ -31,6 +31,9 @@ class NucleiHealthResponse(BaseModel):
     message: str
     version: Optional[str] = None
     details: Dict[str, Any] = Field(default_factory=dict)
+    # Discrete UI state: available | unavailable | unknown. Absent only when an
+    # older payload is returned by a pre-upgrade worker.
+    status: Optional[str] = "unknown"
 
 
 class NucleiTemplatesStatusResponse(BaseModel):

@@ -77,53 +77,36 @@ def nuclei_health() -> NucleiHealthResponse:
     """Report Nuclei availability inside the scanner execution environment.
 
     The API image intentionally ships without scanner binaries, so the accurate
-    signal comes from the Celery worker that actually executes Nuclei.
+    signal comes from the Celery worker that actually executes Nuclei. Probes run
+    on the bounded ``control`` queue and degrade to a sanitized ``unknown`` state
+    rather than reporting a busy scanner as unavailable.
     """
 
-    try:
-        from app.workers.celery_app import app as celery_app
+    from app.services.scanner_health import probe_scanner_health
 
-        result = celery_app.send_task(
-            "app.workers.scan_tasks.nuclei_health_probe", queue="scans"
-        ).get(timeout=15)
-        return NucleiHealthResponse(
-            ok=bool(result.get("ok")),
-            message=result.get("message") or "",
-            version=result.get("version"),
-            details=result.get("details") or {},
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        return NucleiHealthResponse(
-            ok=False,
-            message=f"Scanner worker unreachable: {exc}",
-            version=None,
-            details={},
-        )
+    result = probe_scanner_health("app.workers.scan_tasks.nuclei_health_probe")
+    return NucleiHealthResponse(
+        ok=bool(result.get("ok")),
+        message=result.get("message") or "",
+        version=result.get("version"),
+        details=result.get("details") or {},
+        status=result.get("status") or "unknown",
+    )
 
 
 @router.get("/version")
 def nuclei_version() -> dict:
     """Return the pinned Nuclei version and the worker-reported version."""
 
-    try:
-        from app.workers.celery_app import app as celery_app
+    from app.services.scanner_health import probe_scanner_health
 
-        result = celery_app.send_task(
-            "app.workers.scan_tasks.nuclei_health_probe", queue="scans"
-        ).get(timeout=15)
-        return {
-            "pinned_version": settings.NUCLEI_PINNED_VERSION,
-            "detected_version": result.get("version"),
-            "ok": bool(result.get("ok")),
-            "message": result.get("message") or "",
-        }
-    except Exception as exc:  # pragma: no cover - broker/worker unavailable
-        return {
-            "pinned_version": settings.NUCLEI_PINNED_VERSION,
-            "detected_version": None,
-            "ok": False,
-            "message": f"Scanner worker unreachable: {exc}",
-        }
+    result = probe_scanner_health("app.workers.scan_tasks.nuclei_health_probe")
+    return {
+        "pinned_version": settings.NUCLEI_PINNED_VERSION,
+        "detected_version": result.get("version"),
+        "ok": bool(result.get("ok")),
+        "message": result.get("message") or "",
+    }
 
 
 @router.get("/profiles", response_model=NucleiProfilesResponse)

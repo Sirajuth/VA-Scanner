@@ -3,7 +3,10 @@
 import Link from "next/link"
 import { useCallback, useEffect, useState } from "react"
 import DashboardShell from "@/components/DashboardShell"
-import { api } from "@/app/api"
+import BackButton from "@/components/BackButton"
+import Modal from "@/components/Modal"
+import { useToast } from "@/components/Toast"
+import { api, getErrorMessage } from "@/app/api"
 
 type ScanJob = {
   id: string
@@ -107,14 +110,18 @@ export default function NmapScanDetailPage({ params }: { params: { id: string } 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [tab, setTab] = useState<"hosts" | "ports" | "nse" | "findings">("hosts")
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [cancelBusy, setCancelBusy] = useState(false)
+  const [cancelError, setCancelError] = useState<string | null>(null)
+  const toast = useToast()
 
   const load = useCallback(async () => {
     try {
       const data = await api.nmap.results(params.id)
       setResults(data)
       setError(null)
-    } catch (e: any) {
-      setError(e.message || "Failed to load scan results")
+    } catch (e) {
+      setError(getErrorMessage(e, "Failed to load scan results."))
     } finally {
       setLoading(false)
     }
@@ -127,12 +134,17 @@ export default function NmapScanDetailPage({ params }: { params: { id: string } 
   }, [load])
 
   const cancelScan = async () => {
-    if (!window.confirm("Cancel this scan? Partial results are preserved.")) return
+    setCancelBusy(true)
+    setCancelError(null)
     try {
       await api.scans.cancel(params.id)
+      toast.success("Cancellation requested. Partial results are preserved.")
+      setConfirmCancel(false)
       await load()
-    } catch (e: any) {
-      setError(e.message)
+    } catch (e) {
+      setCancelError(getErrorMessage(e, "Could not cancel the scan."))
+    } finally {
+      setCancelBusy(false)
     }
   }
 
@@ -168,11 +180,13 @@ export default function NmapScanDetailPage({ params }: { params: { id: string } 
       title={`Nmap Scan · ${job.profile}`}
       description={`Job ${job.id.slice(0, 8)}… · started ${formatDate(job.started_at)}`}
     >
-      {error && (
-        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>
-      )}
+      <div className="space-y-6">
+        <BackButton fallbackHref="/scans" />
+        {error && (
+          <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>
+        )}
 
-      <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <StatCard label="Status" value={job.status} />
         <StatCard label="Progress" value={job.progress_state} />
         <StatCard label="Hosts" value={summary.hosts ?? results.hosts.length} />
@@ -183,7 +197,7 @@ export default function NmapScanDetailPage({ params }: { params: { id: string } 
       <div className="mb-6 flex flex-wrap items-center gap-3">
         {active && (
           <button
-            onClick={cancelScan}
+            onClick={() => { setCancelError(null); setConfirmCancel(true) }}
             className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700"
           >
             Cancel scan
@@ -191,7 +205,7 @@ export default function NmapScanDetailPage({ params }: { params: { id: string } 
         )}
         {job.status === "failed" && job.error_message && (
           <div className="rounded border border-red-200 bg-red-50 p-3 text-xs text-red-700">
-            {job.error_message}
+            <span className="font-medium">Scan failed.</span> {safeScanError(job.error_message)}
           </div>
         )}
         <Link href="/scans" className="text-sm text-blue-600 underline">Back to scans</Link>
@@ -345,8 +359,31 @@ export default function NmapScanDetailPage({ params }: { params: { id: string } 
           </div>
         )}
       </div>
+      </div>
+
+      <Modal
+        open={confirmCancel}
+        title="Cancel this scan?"
+        description="The Nmap scan will be stopped gracefully and partial results are preserved. This cannot be undone."
+        confirmLabel="Cancel scan"
+        danger
+        busy={cancelBusy}
+        error={cancelError}
+        onConfirm={cancelScan}
+        onClose={() => { if (!cancelBusy) { setConfirmCancel(false); setCancelError(null) } }}
+      />
     </DashboardShell>
   )
+}
+
+/** Reduce stored scanner diagnostics to a short, user-safe explanation. */
+function safeScanError(raw: string): string {
+  const text = raw.trim()
+  if (!text) return "The scanner did not return a reason."
+  if (/traceback|exception|sqlalchemy|stack trace|\/app\/|\/tmp\/|redis:\/\/|celery|psycopg|connection refused|timeout/i.test(text)) {
+    return "The scanner reported an internal error while running. Check the application logs for details."
+  }
+  return text.length > 240 ? `${text.slice(0, 240)}…` : text
 }
 
 function StatCard({ label, value }: { label: string; value: string | number }) {

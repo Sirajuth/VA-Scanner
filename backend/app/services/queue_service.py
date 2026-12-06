@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.models.campaign import AssessmentCampaign, CampaignTarget, TargetStatus
 from app.models.scan import ScanEvent, ScanJob, ScanJobStatus
 
 VALID_TRANSITIONS: Dict[str, set[str]] = {
@@ -56,6 +57,85 @@ def add_event(
 
 class InvalidTransitionError(ValueError):
     """Raised when an invalid scan job state transition is attempted."""
+
+
+def _latest_jobs_by_scanner(jobs: List[ScanJob]) -> List[ScanJob]:
+    """Return the latest job for each scanner, ignoring older reruns."""
+
+    latest: Dict[str, ScanJob] = {}
+    for job in sorted(jobs, key=lambda item: item.created_at):
+        latest[job.scanner_type] = job
+    return list(latest.values())
+
+
+def _status_from_jobs(jobs: List[ScanJob]) -> str:
+    """Derive a target/campaign status from its latest scanner jobs."""
+
+    statuses = [job.status for job in jobs]
+    if not statuses:
+        return TargetStatus.PENDING
+    if ScanJobStatus.RUNNING in statuses:
+        return TargetStatus.RUNNING
+    if ScanJobStatus.QUEUED in statuses:
+        return TargetStatus.QUEUED
+    if ScanJobStatus.PENDING in statuses:
+        return TargetStatus.PENDING
+    if any(status == ScanJobStatus.FAILED for status in statuses):
+        return TargetStatus.FAILED
+    if any(status == ScanJobStatus.CANCELLED for status in statuses):
+        return TargetStatus.CANCELLED
+    return TargetStatus.COMPLETED
+
+
+def refresh_campaign_progress(db: Session, campaign_target_id: uuid.UUID) -> None:
+    """Refresh target and campaign lifecycle state from authoritative job rows.
+
+    This is called in the same transaction as a job transition. It prevents a
+    campaign from remaining permanently queued after its final scanner finishes,
+    while preserving explicit cancellation and historical terminal states.
+    """
+
+    target = db.get(CampaignTarget, campaign_target_id)
+    if target is None:
+        return
+    campaign = db.get(AssessmentCampaign, target.campaign_id)
+    if campaign is None:
+        return
+
+    target_jobs = list(
+        db.scalars(select(ScanJob).where(ScanJob.campaign_target_id == target.id))
+    )
+    target.status = _status_from_jobs(_latest_jobs_by_scanner(target_jobs))
+    now = utcnow()
+    if target.status == TargetStatus.COMPLETED:
+        target.completed_at = target.completed_at or now
+    elif target.status == TargetStatus.CANCELLED:
+        target.cancelled_at = target.cancelled_at or now
+        target.completed_at = target.completed_at or now
+    elif target.status == TargetStatus.FAILED:
+        target.completed_at = target.completed_at or now
+
+    # Do not rewrite a campaign the user already cancelled or a historical
+    # completed/failed campaign. Active campaigns track their child jobs.
+    if campaign.status not in {"queued", "running"}:
+        return
+    campaign_targets = list(
+        db.scalars(select(CampaignTarget).where(CampaignTarget.campaign_id == campaign.id))
+    )
+    campaign_jobs: List[ScanJob] = []
+    for item in campaign_targets:
+        rows = list(db.scalars(select(ScanJob).where(ScanJob.campaign_target_id == item.id)))
+        campaign_jobs.extend(_latest_jobs_by_scanner(rows))
+    campaign.status = _status_from_jobs(campaign_jobs)
+    if campaign.status == TargetStatus.RUNNING:
+        campaign.started_at = campaign.started_at or now
+    elif campaign.status == TargetStatus.COMPLETED:
+        campaign.completed_at = campaign.completed_at or now
+    elif campaign.status == TargetStatus.FAILED:
+        campaign.completed_at = campaign.completed_at or now
+    elif campaign.status == TargetStatus.CANCELLED:
+        campaign.cancelled_at = campaign.cancelled_at or now
+        campaign.completed_at = campaign.completed_at or now
 
 
 def transition_job(
@@ -118,6 +198,7 @@ def transition_job(
         message or f"Job {old_status} -> {new_status}",
         commit=False,
     )
+    refresh_campaign_progress(db, job.campaign_target_id)
     db.commit()
     db.refresh(job)
     return job
@@ -197,6 +278,7 @@ def request_cancellation(db: Session, job_id: uuid.UUID) -> ScanJob:
         job.completed_at = job.completed_at or job.cancelled_at
         job.progress_state = "Cancelled"
         add_event(db, job.id, "job_cancelled", "Queued job cancelled before execution", commit=False)
+    refresh_campaign_progress(db, job.campaign_target_id)
     db.commit()
     db.refresh(job)
     return job

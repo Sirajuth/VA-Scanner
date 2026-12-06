@@ -3,7 +3,10 @@
 import Link from "next/link"
 import { useCallback, useEffect, useState } from "react"
 import DashboardShell from "@/components/DashboardShell"
-import { api } from "@/app/api"
+import BackButton from "@/components/BackButton"
+import Modal from "@/components/Modal"
+import { useToast } from "@/components/Toast"
+import { api, getErrorMessage } from "@/app/api"
 
 type ScanJob = {
   id: string
@@ -69,15 +72,18 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [cancelError, setCancelError] = useState<string | null>(null)
   const [severityFilter, setSeverityFilter] = useState("")
+  const toast = useToast()
 
   const load = useCallback(async () => {
     try {
       const data = await api.zap.results(params.id)
       setResults(data)
       setError(null)
-    } catch (e: any) {
-      setError(e.message || "Failed to load ZAP scan results")
+    } catch (e) {
+      setError(getErrorMessage(e, "Failed to load ZAP scan results."))
     } finally {
       setLoading(false)
     }
@@ -90,13 +96,15 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
   }, [load])
 
   const cancel = async () => {
-    if (!window.confirm("Cancel this scan? Partial results and alerts are preserved.")) return
+    setConfirmCancel(false)
     setCancelling(true)
+    setCancelError(null)
     try {
       await api.scans.cancel(params.id)
+      toast.success("Cancellation requested. Partial results and alerts are preserved.")
       await load()
-    } catch (e: any) {
-      setError(e.message)
+    } catch (e) {
+      setCancelError(getErrorMessage(e, "Could not cancel the scan."))
     } finally {
       setCancelling(false)
     }
@@ -105,9 +113,10 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
   const retry = async () => {
     try {
       await api.scans.retry(params.id)
+      toast.success("Retry scheduled.")
       await load()
-    } catch (e: any) {
-      setError(e.message)
+    } catch (e) {
+      toast.error(getErrorMessage(e, "Could not schedule a retry."))
     }
   }
 
@@ -158,6 +167,7 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
       description={`Job ${job?.id} · ${job?.status}`}
     >
       <div className="space-y-6">
+        <BackButton fallbackHref="/zap" />
         {error && (
           <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
             {error}
@@ -185,7 +195,7 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
           )}
           {canCancel && (
             <button
-              onClick={cancel}
+              onClick={() => { setCancelError(null); setConfirmCancel(true) }}
               disabled={cancelling}
               className="rounded bg-red-600 px-4 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50"
             >
@@ -203,9 +213,6 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
           <Link href="/zap" className="text-sm text-blue-600 underline">
             Back to ZAP scans
           </Link>
-          {job?.error_message && (
-            <span className="text-xs text-red-600">{job.error_message}</span>
-          )}
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -336,6 +343,18 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
           )}
         </section>
       </div>
+
+      <Modal
+        open={confirmCancel}
+        title="Cancel this scan?"
+        description="The ZAP scan will be stopped gracefully and partial results and alerts are preserved. This cannot be undone."
+        confirmLabel="Cancel scan"
+        danger
+        busy={cancelling}
+        error={cancelError}
+        onConfirm={cancel}
+        onClose={() => { if (!cancelling) { setConfirmCancel(false); setCancelError(null) } }}
+      />
     </DashboardShell>
   )
 }

@@ -78,16 +78,16 @@ def _load_zap_job(db: Session, job_id: UUID) -> ScanJob:
 
 
 def _probe_zap_worker(timeout: int = 20) -> dict:
-    """Return the worker ZAP health probe payload (never includes the key)."""
+    """Return the worker ZAP health probe payload (never includes the key).
 
-    try:
-        from app.workers.celery_app import app as celery_app
+    Delegates to the shared bounded probe so a saturated ``scans`` queue can
+    never make ZAP look unreachable; returns a sanitized ``unknown`` payload when
+    the probe cannot complete.
+    """
 
-        return celery_app.send_task(
-            "app.workers.scan_tasks.zap_health_probe", queue="scans"
-        ).get(timeout=timeout)
-    except Exception as exc:  # pragma: no cover - broker/worker unavailable
-        return {"ok": False, "message": f"Scanner worker unreachable: {exc}", "details": {}}
+    from app.services.scanner_health import probe_scanner_health
+
+    return probe_scanner_health("app.workers.scan_tasks.zap_health_probe")
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +105,7 @@ def zap_health() -> ZapHealthResponse:
         message=probe.get("message") or "",
         version=probe.get("version"),
         details=probe.get("details") or {},
+        status=probe.get("status") or "unknown",
     )
 
 

@@ -39,12 +39,21 @@ app.conf.update(
         # Dedicated reporting queue so report rendering never consumes scanner
         # worker slots.
         Queue("reports"),
+        # Dedicated lightweight health/status queue. Scanner health probes are
+        # short tasks that must stay responsive even while long scans saturate
+        # the "scans" queue, so they get their own capacity.
+        Queue("control"),
     ),
     task_routes={
         "app.workers.scan_tasks.execute_scan_task": {"queue": "scans"},
         "app.workers.scan_tasks.dispatch_queued_jobs_task": {"queue": "scans"},
         "app.workers.scan_tasks.reconcile_jobs_task": {"queue": "scans"},
-        "app.workers.scan_tasks.worker_health_task": {"queue": "scans"},
+        # Health probes run on the control queue so a saturated scans queue can
+        # never make the UI report a healthy scanner as unreachable.
+        "app.workers.scan_tasks.nmap_health_probe": {"queue": "control"},
+        "app.workers.scan_tasks.nuclei_health_probe": {"queue": "control"},
+        "app.workers.scan_tasks.zap_health_probe": {"queue": "control"},
+        "app.workers.scan_tasks.worker_health_task": {"queue": "control"},
         "app.workers.intelligence_tasks.sync_nvd_task": {"queue": "intelligence"},
         "app.workers.intelligence_tasks.sync_kev_task": {"queue": "intelligence"},
         "app.workers.intelligence_tasks.sync_epss_task": {"queue": "intelligence"},

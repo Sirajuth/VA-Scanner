@@ -63,12 +63,14 @@ def _target(target, title="t"):
 @pytest.mark.parametrize(
     "assessment_type,target",
     [
-        ("combined", "web.example.test"),  # combined + valid host target
+        ("combined", "web.example.test"),  # combined + valid web/host target
         ("combined", "http://web.example.test"),  # combined + valid web application target
         ("combined", "10.0.0.0/24"),  # combined + network target
-        ("host_network", "web.example.test"),  # host_network + valid host target
+        # (host_network + domain is intentionally NOT accepted here: a domain is a
+        # web application and belongs to web_application/combined campaigns.)
         ("host_network", "10.0.0.5"),  # host_network + ip target
         ("host_network", "10.0.0.0/24"),  # host_network + valid network target
+        ("web_application", "web.example.test"),  # web_application + bare domain
         ("web_application", "http://web.example.test"),  # web_application + valid web URL
         ("web_application", "https://app.example.test/login"),
     ],
@@ -87,6 +89,7 @@ def test_d1_valid_inline_target_accepted(client, assessment_type, target):
         ("combined", "http://bad host!.test"),  # invalid target syntax
         ("combined", "not a valid host!"),
         ("host_network", "!!invalid!!"),
+        ("host_network", "web.example.test"),  # domain is a web application, not host/network
         ("web_application", "10.0.0.0/24"),  # network target is not a web target
         ("web_application", "not a url"),
     ],

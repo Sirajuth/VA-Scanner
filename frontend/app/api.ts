@@ -21,6 +21,73 @@ export function setUnauthorizedHandler(handler: (() => void) | null) {
   _onUnauthorized = handler
 }
 
+/**
+ * Structured API error. The `message` is always safe to show a user (never a raw
+ * backend exception, stack trace, SQL, or internal URL). `raw` is empty unless
+ * the backend supplied a clean, human-readable detail.
+ */
+export class ApiError extends Error {
+  status: number
+  fieldErrors?: Array<{ line: number; input: string; message: string }>
+
+  constructor(message: string, status: number, fieldErrors?: Array<{ line: number; input: string; message: string }>) {
+    super(message)
+    this.name = "ApiError"
+    this.status = status
+    this.fieldErrors = fieldErrors
+  }
+}
+
+/** Reduce a backend error envelope to a user-facing message. */
+function extractApiError(status: number, bodyText: string): ApiError {
+  let detail = ""
+  let fieldErrors: Array<{ line: number; input: string; message: string }> | undefined
+  try {
+    const parsed = JSON.parse(bodyText)
+    const err = parsed?.error ?? parsed
+    if (typeof err?.detail === "string") detail = err.detail
+    if (Array.isArray(err?.errors)) fieldErrors = err.errors
+  } catch {
+    // Non-JSON body: keep detail empty so we fall back to a generic message.
+  }
+  const message = safeApiDetail(detail, status)
+  return new ApiError(message, status, fieldErrors)
+}
+
+/** Return only a bounded, non-diagnostic backend message safe for display. */
+function safeApiDetail(detail: string, status: number): string {
+  const fallback = GENERIC_STATUS_MESSAGES[status] || "The request could not be completed."
+  const value = detail.trim()
+  if (!value || value.length > 400) return fallback
+  if (
+    /traceback|sqlalchemy|stack trace|internal server|exception|\\\/app\\\/|\\\/tmp\\\/|redis:\\\/\\\/|postgres(?:ql)?:\\\/\\\/|celery|uuid\(|select\s+.+\s+from/i.test(
+      value,
+    )
+  ) {
+    return fallback
+  }
+  return value
+}
+
+/** One safe error-message strategy for all frontend callers. */
+export function getErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof ApiError ? error.message : fallback
+}
+
+const GENERIC_STATUS_MESSAGES: Record<number, string> = {
+  400: "The request could not be processed.",
+  401: "You need to sign in to continue.",
+  403: "You do not have permission to do that.",
+  404: "That item could not be found.",
+  409: "That action conflicts with the current state.",
+  422: "Some of the provided values are not valid.",
+  429: "Too many requests. Please wait a moment and try again.",
+  500: "Something went wrong on the server. Please try again.",
+  502: "The service is temporarily unavailable.",
+  503: "The service is temporarily unavailable.",
+  504: "The request timed out. Please try again.",
+}
+
 export async function request<T>(
   path: string,
   options: RequestInit = {}
@@ -32,17 +99,34 @@ export async function request<T>(
   if (_accessToken) {
     headers["Authorization"] = `Bearer ${_accessToken}`
   }
-  const res = await fetch(`${API_URL}${path}`, {
-    headers,
-    ...options,
-  })
+  let res: Response
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      headers,
+      ...options,
+    })
+  } catch {
+    throw new ApiError(
+      "Unable to reach the server. Check your connection and try again.",
+      0,
+    )
+  }
   if (!res.ok) {
     if (res.status === 401 && _onUnauthorized) {
       _onUnauthorized()
     }
-    throw new Error(`API error ${res.status}: ${await res.text()}`)
+    throw extractApiError(res.status, await res.text())
   }
-  return res.json()
+  // DELETE endpoints commonly return 204 No Content. Calling res.json() on an
+  // empty body made successful deletes look like frontend failures.
+  if (res.status === 204) return undefined as T
+  const text = await res.text()
+  if (!text) return undefined as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new ApiError("The server returned an unexpected response.", res.status)
+  }
 }
 
 export const api = {
@@ -51,6 +135,28 @@ export const api = {
   redisHealth: () =>
     request<{ status: string; redis: string }>("/api/v1/health/redis"),
   ready: () => request<{ status: string }>("/api/v1/health/ready"),
+
+  // --- Dashboard (real aggregate data) ---
+  dashboard: () =>
+    request<{
+      assets: { total: number }
+      campaigns: { total: number }
+      jobs: {
+        total: number; pending: number; queued: number; running: number;
+        completed: number; failed: number; cancelled: number;
+      }
+      findings: { total: number; severity: Record<string, number> }
+      recent_jobs: Array<{
+        id: string; scanner_type: string; scanner_label: string; status: string;
+        display_name: string | null; target: string | null; progress_state: string;
+        created_at: string | null;
+      }>
+      recent_campaigns: Array<{
+        id: string; name: string; assessment_type: string; status: string;
+        target_count: number; created_at: string | null;
+      }>
+      trend: Array<{ date: string; scans: number; findings: number }>
+    }>("/api/v1/scans/dashboard"),
 
   // --- Assets ---
   assets: {
@@ -84,6 +190,24 @@ export const api = {
     get: (campaignId: string, targetId: string) => request<any>(`/api/v1/campaigns/${campaignId}/targets/${targetId}`),
     remove: (campaignId: string, targetId: string) => request<any>(`/api/v1/campaigns/${campaignId}/targets/${targetId}`, { method: "DELETE" }),
     removeMany: (campaignId: string, body: any) => request<any>(`/api/v1/campaigns/${campaignId}/targets`, { method: "DELETE", body: JSON.stringify(body) }),
+    /** Validate multiline bulk input for a type (campaign create, no id yet). */
+    validateByType: (assessmentType: string, input: string) =>
+      request<{ valid: boolean; parsed: Array<{ line: number; name: string; target: string }>; errors: Array<{ line: number; input: string; message: string }> }>(
+        `/api/v1/campaigns/targets/validate`,
+        { method: "POST", body: JSON.stringify({ assessment_type: assessmentType, input }) },
+      ),
+    /** Validate multiline bulk input without persisting. Returns per-line errors. */
+    bulkValidate: (campaignId: string, input: string) =>
+      request<{ valid: boolean; parsed: Array<{ line: number; name: string; target: string }>; errors: Array<{ line: number; input: string; message: string }> }>(
+        `/api/v1/campaigns/${campaignId}/targets/bulk/validate`,
+        { method: "POST", body: JSON.stringify({ input }) },
+      ),
+    /** Persist validated multiline bulk input. */
+    bulkAdd: (campaignId: string, input: string) =>
+      request<{ created: number; items: any[] }>(
+        `/api/v1/campaigns/${campaignId}/targets/bulk`,
+        { method: "POST", body: JSON.stringify({ input }) },
+      ),
   },
 
   // --- Scan jobs ---
@@ -98,6 +222,7 @@ export const api = {
     cancel: (id: string) => request<any>(`/api/v1/scans/${id}/cancel`, { method: "POST" }),
     retry: (id: string) => request<any>(`/api/v1/scans/${id}/retry`, { method: "POST" }),
     dispatch: (id: string) => request<any>(`/api/v1/scans/${id}/dispatch`, { method: "POST" }),
+    delete: (id: string) => request<any>(`/api/v1/scans/${id}`, { method: "DELETE" }),
     reconcile: () => request<any>("/api/v1/scans/reconcile", { method: "POST" }),
     queue: (params?: { status?: string; campaign_id?: string; scanner_type?: string; limit?: number; offset?: number }) => {
       const qs = new URLSearchParams(params as Record<string, string>).toString()
@@ -115,15 +240,85 @@ export const api = {
       progress_percent: number; started_at: string | null;
       completed_at: string | null; cancelled_at: string | null;
     }>(`/api/v1/scans/campaigns/${campaignId}/progress`),
-    startCampaign: (campaignId: string, body: { scanner_type: string; profile?: string; config?: any }) =>
+    startCampaign: (campaignId: string, body: {
+      scanner_type: string
+      profile?: string
+      config?: any
+      authorization_acknowledged?: boolean
+    }) =>
       request<any>(`/api/v1/scans/campaigns/${campaignId}/start`, { method: "POST", body: JSON.stringify(body) }),
     cancelCampaign: (campaignId: string) =>
       request<any>(`/api/v1/scans/campaigns/${campaignId}/cancel`, { method: "POST" }),
+
+    // Individual combined assessment: one target -> all applicable scanners.
+    startAssessment: (body: {
+      campaign_target_id?: string
+      asset_id?: string
+      target?: string
+      name?: string
+      profile?: string
+      config?: Record<string, any>
+      authorization_acknowledged: boolean
+      active_scan_confirmed?: boolean
+    }) => request<any>("/api/v1/scans/assess", { method: "POST", body: JSON.stringify(body) }),
+
+    /** Classify a raw target and report applicable scanners (no scan started). */
+    previewTarget: (target: string) =>
+      request<{
+        valid: boolean
+        error: string | null
+        target?: string
+        normalized?: string
+        target_type: string | null
+        scanners: string[]
+        skipped: Array<{ scanner_type: string; reason: string }>
+      }>("/api/v1/scans/assess/preview", { method: "POST", body: JSON.stringify({ target }) }),
+
+    // Individual assessments monitoring (list + detail + cancel).
+    individualList: () => request<any[]>("/api/v1/scans/individual"),
+    individualGet: (targetId: string) => request<any>(`/api/v1/scans/individual/${targetId}`),
+    individualCancel: (targetId: string) =>
+      request<any>(`/api/v1/scans/individual/${targetId}/cancel`, { method: "POST" }),
+
+    // Campaign-wide per-target / per-scanner progress breakdown.
+    campaignProgressDetail: (campaignId: string) =>
+      request<{
+        campaign_id: string
+        campaign_name: string
+        status: string
+        total_targets: number
+        completed_targets: number
+        total_jobs: number
+        progress_percent: number
+        status_counts: Record<string, number>
+        targets: Array<{
+          target_id: string
+          title: string
+          target: string
+          target_type: string
+          status: string
+          total_jobs: number
+          finished_jobs: number
+          completed: number
+          failed: number
+          cancelled: number
+          active: number
+          progress_percent: number
+          jobs: Array<{
+            id: string
+            scanner_type: string
+            scanner_label: string
+            status: string
+            progress_state: string
+            display_name: string
+          }>
+        }>
+      }>(`/api/v1/scans/campaigns/${campaignId}/detail`),
   },
 
   // --- Findings ---
   findings: {
-    list: (params?: { campaign_id?: string; asset_id?: string; severity?: string; detection_source?: string; cve_id?: string; search?: string }) => {
+    list: (params?: { campaign_id?: string; asset_id?: string; severity?: string; detection_source?: string; cve_id?: string; verification_status?: string; search?: string }) => {
       const qs = new URLSearchParams(params as Record<string, string>).toString()
       return request<any[]>(`/api/v1/findings${qs ? "?" + qs : ""}`)
     },

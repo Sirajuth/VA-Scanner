@@ -1,4 +1,5 @@
 import Link from "next/link"
+import { usePathname } from "next/navigation"
 
 type NavItem = {
   href: string
@@ -8,6 +9,7 @@ type NavItem = {
 const navItems: NavItem[] = [
   { href: "/", label: "Dashboard" },
   { href: "/campaigns", label: "Assessment Campaigns" },
+  { href: "/individual", label: "Individual Scans" },
   { href: "/scans", label: "Nmap Scans" },
   { href: "/nuclei", label: "Nuclei Scans" },
   { href: "/zap", label: "ZAP Scans" },
@@ -22,8 +24,15 @@ const navItems: NavItem[] = [
 ]
 
 export default function Sidebar() {
+  const pathname = usePathname()
+
+  const isActive = (href: string) =>
+    href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(href + "/")
+
   return (
-    <aside className="w-64 shrink-0 border-r border-gray-200 bg-white">
+    // Fixed/sticky sidebar: it stays put while the main content scrolls, and
+    // scrolls internally if the navigation is taller than the viewport.
+    <aside className="h-full w-64 shrink-0 overflow-y-auto border-r border-gray-200 bg-white">
       <div className="flex h-16 items-center border-b border-gray-200 px-6">
         <span className="text-lg font-semibold text-gray-900">VA Scanner</span>
       </div>
@@ -32,7 +41,12 @@ export default function Sidebar() {
           <Link
             key={item.href}
             href={item.href}
-            className="rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 hover:text-gray-900"
+            aria-current={isActive(item.href) ? "page" : undefined}
+            className={`rounded-md px-3 py-2 text-sm font-medium ${
+              isActive(item.href)
+                ? "bg-gray-100 text-gray-900"
+                : "text-gray-700 hover:bg-gray-100 hover:text-gray-900"
+            }`}
           >
             {item.label}
           </Link>

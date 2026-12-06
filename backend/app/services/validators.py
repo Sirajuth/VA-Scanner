@@ -145,10 +145,11 @@ def validate_target_info(value: str, asset_type: str) -> tuple[bool, str]:
         "web_application": {"url", "hostname", "ip"},
         "domain": {"hostname"},
         "ip_range": {"ip", "cidr"},
-        # Campaign assessment types reuse asset-type semantics of the targets
-        # they collect: host_network campaigns take host/network targets, and
-        # combined campaigns additionally accept web application targets.
-        "host_network": {"hostname", "ip", "cidr"},
+        # Campaign assessment types must agree with the central scanner
+        # classification: domains are web applications by default, while
+        # host/network campaigns accept only IP and CIDR/network targets.
+        "host_network": {"ip", "cidr"},
+        "web_application": {"url", "hostname"},
         "combined": {"url", "hostname", "ip", "cidr"},
     }
     allowed = allowed_types.get(asset_type, set())

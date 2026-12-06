@@ -102,7 +102,15 @@ def validate_zap_scan_request(
     errors.extend(config_errors)
     warnings.extend(config_warnings)
 
-    scope = validate_web_target(campaign_target.target)
+    # A bare domain (e.g. ``app.example.com``) is a valid web application target;
+    # normalise it to ``https://`` so ZAP's URL scope accepts it. Already-schemed
+    # URLs pass through unchanged. This does not affect target-type classification
+    # (that is decided centrally, independent of DNS/scheme).
+    _web_url = campaign_target.target.strip()
+    if _web_url and "://" not in _web_url:
+        _web_url = "https://" + _web_url
+
+    scope = validate_web_target(_web_url)
     if not scope.ok:
         errors.append(f"Target '{campaign_target.target}' rejected: {scope.error}")
     else:

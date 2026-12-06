@@ -6,7 +6,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
 from app.api.api_router import api_router
-from app.api.errors import http_exception_handler
+from app.api.errors import (
+    http_exception_handler,
+    unhandled_exception_handler,
+    ValidationErrorEnvelope,
+    validation_error_handler,
+)
 from app.config import settings
 from app.db.session import SessionLocal
 
@@ -56,6 +61,10 @@ def create_app() -> FastAPI:
     )
 
     app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(ValidationErrorEnvelope, validation_error_handler)
+    # Defense-in-depth: any unhandled exception is logged server-side and reduced
+    # to a generic 500 so no stack trace / SQL / internal URL reaches a client.
+    app.add_exception_handler(Exception, unhandled_exception_handler)
 
     app.include_router(api_router, prefix="/api/v1")
 

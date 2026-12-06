@@ -52,7 +52,7 @@ export default function Topbar() {
             </button>
           </>
         ) : (
-          <span className="text-gray-500">Self-Hosted VAP</span>
+          <span className="text-gray-500" aria-hidden="true" />
         )}
       </div>
     </header>
