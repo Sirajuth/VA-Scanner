@@ -48,6 +48,7 @@ from app.services.target_scope import describe_scope_limits
 from app.services.zap_profiles import (
     ACTIVE_POLICY,
     PROFILE_DEFAULTS,
+    SCAN_MODE_DESCRIPTIONS,
     SCAN_PROFILES,
     blocked_active_scanner_ids,
     normalize_zap_config,
@@ -171,6 +172,7 @@ def list_profiles() -> ZapProfilesResponse:
             "max_depth": settings.ZAP_MAX_DEPTH,
             "max_request_rate": settings.ZAP_MAX_REQUEST_RATE,
             "scan_modes": ["passive", "active"],
+            "scan_mode_descriptions": dict(SCAN_MODE_DESCRIPTIONS),
             "default_config": dict(PROFILE_DEFAULTS["quick"]),
         }
     )

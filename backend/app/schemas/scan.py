@@ -57,6 +57,41 @@ class AssessmentStart(BaseModel):
     active_scan_confirmed: bool = False
 
 
+class IndividualAssessmentUpdate(BaseModel):
+    """Editable metadata/configuration of a saved individual assessment.
+
+    Only the assessment's *current* configuration is changed. Historical scan
+    jobs keep their own immutable target/profile/config snapshot.
+    """
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    target: Optional[str] = Field(default=None, min_length=1, max_length=1024)
+    profile: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    config: Optional[dict[str, Any]] = None
+    authorization_acknowledged: bool = False
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class IndividualAssessmentArchive(BaseModel):
+    """Archive (soft-delete) request for an individual assessment."""
+
+    reason: Optional[str] = Field(default=None, max_length=255)
+
+
+class IndividualAssessmentRun(BaseModel):
+    """Re-run a saved individual assessment.
+
+    ``authorization_acknowledged`` is mandatory: a re-run launches new scans and
+    must renew the same explicit authorization as a first run.
+    """
+
+    profile: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    config: Optional[dict[str, Any]] = None
+    authorization_acknowledged: bool = False
+    active_scan_confirmed: bool = False
+
+
 class ScanJobResponse(BaseModel):
     id: UUID
     campaign_target_id: UUID

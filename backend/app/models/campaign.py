@@ -149,6 +149,18 @@ class CampaignTarget(UUIDMixin, TimestampMixin, Base):
     )
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+    # --- Individual-assessment lifecycle (archive without deleting history) ---
+    # An individual assessment is a target row inside a synthetic container
+    # campaign. Archiving marks it here so the target (and everything that
+    # references it: jobs, findings, detections, reports) is preserved.
+    archived_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    archive_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # Last explicit run configuration, reused by "Run again".
+    saved_config_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    saved_profile: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
     campaign: Mapped["AssessmentCampaign"] = relationship(
         "AssessmentCampaign", back_populates="targets"
     )

@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useId, useRef } from "react"
+import { useEffect, useId, useRef, type ReactNode } from "react"
 
 type Variant = "danger" | "success" | "error" | "warning" | "info" | "default"
 
@@ -23,6 +23,8 @@ type ModalProps = {
   hideConfirm?: boolean
   onConfirm?: () => void
   onClose: () => void
+  /** Optional custom body (e.g. form fields) rendered above the actions. */
+  children?: ReactNode
 }
 
 const VARIANT_ACCENT: Record<Variant, string> = {
@@ -62,6 +64,7 @@ export default function Modal({
   hideConfirm = false,
   onConfirm,
   onClose,
+  children,
 }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null)
   const titleId = useId()
@@ -159,6 +162,8 @@ export default function Modal({
           </div>
         </div>
 
+        {children}
+
         {error && (
           <div
             role="alert"
@@ -181,9 +186,9 @@ export default function Modal({
           {!hideConfirm && (
             <button
               type="button"
-              onClick={onConfirm}
+              onClick={() => onConfirm?.()}
               data-autofocus={hideConfirm ? undefined : true}
-              disabled={busy}
+              disabled={busy || !onConfirm}
               className={`rounded-md px-4 py-2 text-sm font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50 ${confirmClasses}`}
             >
               {busy ? "Working…" : confirmLabel}

@@ -27,6 +27,15 @@ type Report = {
 
 type Campaign = { id: string; name: string; status: string }
 
+type AssessmentOption = {
+  assessment_id: string
+  assessment_name: string
+  target: string
+  status: string
+  findings_count: number
+  started_at: string | null
+}
+
 const REPORT_TYPES: Array<{ value: ReportType; label: string; hint: string }> = [
   { value: "campaign_assessment", label: "Campaign Assessment", hint: "Full assessment report" },
   { value: "executive", label: "Executive Summary", hint: "Management summary" },
@@ -40,6 +49,15 @@ const FORMAT_LABELS: Record<Format, string> = {
   csv: "CSV",
   xlsx: "XLSX",
 }
+
+// Canonical severity values (must match the backend enum, incl. informational).
+const SEVERITY_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "critical", label: "Critical" },
+  { value: "high", label: "High" },
+  { value: "medium", label: "Medium" },
+  { value: "low", label: "Low" },
+  { value: "informational", label: "Informational" },
+]
 
 function statusBadge(status: string) {
   switch (status) {
@@ -71,7 +89,11 @@ export default function ReportsPage() {
   const [campaignId, setCampaignId] = useState("")
   const [reportType, setReportType] = useState<ReportType>("campaign_assessment")
   const [formats, setFormats] = useState<Format[]>(["pdf"])
-  const [severity, setSeverity] = useState("")
+  const [severities, setSeverities] = useState<string[]>([])
+  const [reportScope, setReportScope] = useState<"campaign" | "individual_assessment">("campaign")
+  const [assessmentId, setAssessmentId] = useState("")
+  const [assessments, setAssessments] = useState<AssessmentOption[]>([])
+  const [validationError, setValidationError] = useState<string | null>(null)
   const [source, setSource] = useState("")
   const [verification, setVerification] = useState("")
   const [includeEvidence, setIncludeEvidence] = useState(false)
@@ -98,6 +120,19 @@ export default function ReportsPage() {
 
   useEffect(() => { loadAll() }, [loadAll])
 
+  // Individual assessments are only needed when that scope is selected. They
+  // are the same records shown on the Individual Scans page (CampaignTarget
+  // rows under the "Individual Assessments" container), so the id sent to the
+  // backend is the validated assessment target id.
+  useEffect(() => {
+    if (reportScope !== "individual_assessment") return
+    let cancelled = false
+    api.scans.individualList()
+      .then((rows: AssessmentOption[]) => { if (!cancelled) setAssessments(rows) })
+      .catch((e: any) => { if (!cancelled) setError(e.message || "Failed to load individual assessments") })
+    return () => { cancelled = true }
+  }, [reportScope])
+
   const visibleReports = useMemo(() => {
     if (!statusFilter) return reports
     return reports.filter((r) => r.status === statusFilter)
@@ -109,21 +144,38 @@ export default function ReportsPage() {
     )
   }
 
+  const toggleSeverity = (value: string) => {
+    setSeverities((prev) =>
+      prev.includes(value) ? prev.filter((s) => s !== value) : [...prev, value]
+    )
+  }
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
-    setCreating(true)
     setError(null)
+    setValidationError(null)
+    if (severities.length === 0) {
+      setValidationError("Select at least one severity before generating a report.")
+      return
+    }
+    if (reportScope === "individual_assessment" && !assessmentId) {
+      setValidationError("Select an individual assessment before generating a report.")
+      return
+    }
+    setCreating(true)
     try {
       const filters: Record<string, any> = {}
-      if (severity) filters.severity = severity
+      filters.severity = severities
       if (source) filters.detection_source = source
       if (verification) filters.verification_status = verification
       if (includeEvidence) filters.include_evidence = true
       await api.reports.create({
-        campaign_id: campaignId || undefined,
+        campaign_id: reportScope === "campaign" ? campaignId || undefined : undefined,
         report_type: reportType,
         formats,
         filters,
+        report_scope: reportScope,
+        assessment_target_id: reportScope === "individual_assessment" ? assessmentId : undefined,
       })
       await loadAll()
     } catch (e: any) {
@@ -175,19 +227,61 @@ export default function ReportsPage() {
         <h3 className="text-sm font-semibold text-gray-900">Generate Report</h3>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="font-medium text-gray-700">Campaign</span>
-            <select
-              value={campaignId}
-              onChange={(e) => setCampaignId(e.target.value)}
-              className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-            >
-              <option value="">All campaigns</option>
-              {campaigns.map((c) => (
-                <option key={c.id} value={c.id}>{c.name}</option>
+          <div className="flex flex-col gap-1 text-sm sm:col-span-2">
+            <span className="font-medium text-gray-700">Report scope</span>
+            <div className="flex flex-wrap gap-2">
+              {([
+                { value: "campaign", label: "Campaign Assessment" },
+                { value: "individual_assessment", label: "Individual Assessment" },
+              ] as const).map((s) => (
+                <button
+                  key={s.value}
+                  type="button"
+                  aria-pressed={reportScope === s.value}
+                  onClick={() => { setReportScope(s.value); setValidationError(null) }}
+                  className={`rounded border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    reportScope === s.value
+                      ? "border-gray-900 bg-gray-900 text-white"
+                      : "border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+                  }`}
+                >
+                  {s.label}
+                </button>
               ))}
-            </select>
-          </label>
+            </div>
+          </div>
+
+          {reportScope === "campaign" ? (
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="font-medium text-gray-700">Campaign</span>
+              <select
+                value={campaignId}
+                onChange={(e) => setCampaignId(e.target.value)}
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+              >
+                <option value="">All campaigns</option>
+                {campaigns.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="font-medium text-gray-700">Individual assessment</span>
+              <select
+                value={assessmentId}
+                onChange={(e) => { setAssessmentId(e.target.value); setValidationError(null) }}
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm"
+              >
+                <option value="">Select an assessment…</option>
+                {assessments.map((a) => (
+                  <option key={a.assessment_id} value={a.assessment_id}>
+                    {a.assessment_name} ({a.target}) · {a.findings_count} findings · {a.status}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
 
           <label className="flex flex-col gap-1 text-sm">
             <span className="font-medium text-gray-700">Report type</span>
@@ -225,21 +319,22 @@ export default function ReportsPage() {
             </div>
           </div>
 
-          <label className="flex flex-col gap-1 text-sm">
+          <div className="flex flex-col gap-1 text-sm">
             <span className="font-medium text-gray-700">Severity filter</span>
-            <select
-              value={severity}
-              onChange={(e) => setSeverity(e.target.value)}
-              className="rounded border border-gray-300 px-2 py-1.5 text-sm"
-            >
-              <option value="">All severities</option>
-              <option value="critical">Critical</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-              <option value="low">Low</option>
-              <option value="informational">Info</option>
-            </select>
-          </label>
+            <div className="flex flex-wrap gap-3 py-1">
+              {SEVERITY_OPTIONS.map((s) => (
+                <label key={s.value} className="flex items-center gap-1.5 text-xs text-gray-700">
+                  <input
+                    type="checkbox"
+                    checked={severities.includes(s.value)}
+                    onChange={() => toggleSeverity(s.value)}
+                    className="rounded border-gray-300"
+                  />
+                  {s.label}
+                </label>
+              ))}
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -283,6 +378,12 @@ export default function ReportsPage() {
             </label>
           </div>
         </div>
+
+        {validationError && (
+          <div role="alert" className="rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700">
+            {validationError}
+          </div>
+        )}
 
         <div className="flex items-center justify-between">
           <p className="text-xs text-gray-500">

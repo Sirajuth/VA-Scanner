@@ -41,10 +41,23 @@ from app.schemas.report import (
     TemplatesResponse,
 )
 from app.services.reporting import service, storage
+from app.api.auth_deps import Principal, require_operator
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/reports", tags=["reports"])
+
+
+def _get_report_or_404(db: Session, report_id: UUID) -> Report:
+    report = db.get(Report, report_id)
+    if report is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
+    return report
+
+
+# Mutations (job creation, cancellation, retry) change queued/completed work,
+# so they require ``operator`` at minimum; reads stay at ``viewer`` (Phase 10).
+_REPORT_MUTATING_METHODS = {"POST"}
 
 
 def _artifact_response(artifact: ReportArtifact):
@@ -81,11 +94,15 @@ def _report_response(db: Session, report: Report) -> ReportResponse:
         error_message=report.error_message,
         artifacts=[_artifact_response(a) for a in artifacts],
         created_at=report.created_at,
-    )
+)
 
 
 @router.post("", response_model=ReportResponse, status_code=status.HTTP_202_ACCEPTED)
-def create_report(payload: ReportCreateRequest, db: Session = Depends(get_db)):
+def create_report(
+    payload: ReportCreateRequest,
+    principal: Principal = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Create a report generation job (queued) and dispatch it asynchronously."""
 
     try:
@@ -97,6 +114,8 @@ def create_report(payload: ReportCreateRequest, db: Session = Depends(get_db)):
             filters=payload.filters,
             requested_by="api",
             title=payload.title,
+            report_scope=payload.report_scope,
+            assessment_target_id=payload.assessment_target_id,
         )
     except service.ReportError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
@@ -225,8 +244,6 @@ def list_reports(
         meta=ReportListMeta(total=total, page=page, per_page=per_page, pages=pages),
     )
 
-
-def _get_report_or_404(db: Session, report_id: UUID) -> Report:
     report = service.get_report(db, report_id)
     if report is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
@@ -242,7 +259,11 @@ def get_report(report_id: UUID, db: Session = Depends(get_db)):
 
 
 @router.post("/{report_id}/cancel", response_model=ReportResponse)
-def cancel_report(report_id: UUID, db: Session = Depends(get_db)):
+def cancel_report(
+    report_id: UUID,
+    principal: Principal = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Cancel a report if cancellation is still possible."""
 
     report = _get_report_or_404(db, report_id)
@@ -254,7 +275,11 @@ def cancel_report(report_id: UUID, db: Session = Depends(get_db)):
 
 
 @router.post("/{report_id}/retry", response_model=ReportResponse)
-def retry_report(report_id: UUID, db: Session = Depends(get_db)):
+def retry_report(
+    report_id: UUID,
+    principal: Principal = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Requeue an eligible failed/cancelled report."""
 
     report = _get_report_or_404(db, report_id)

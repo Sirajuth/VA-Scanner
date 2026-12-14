@@ -194,7 +194,32 @@ class ZapClient:
     # Spider
     # ------------------------------------------------------------------
 
-    def spider_scan(self, target: str, max_children: int, recurse: bool = True) -> int:
+    def spider_set_option(self, name: str, value: str) -> None:
+        """Set a spider option (best effort; unsupported options are ignored)."""
+
+        try:
+            self._call("spider", "setOption" + name, {"String": str(value)})
+        except ZapError:
+            try:
+                self._call("spider", "setOption" + name, {"Integer": str(value)})
+            except ZapError:
+                pass
+
+    def spider_scan(
+        self,
+        target: str,
+        max_children: int,
+        recurse: bool = True,
+        max_depth: Optional[int] = None,
+        max_duration_seconds: Optional[int] = None,
+    ) -> int:
+        # Apply the crawl bounds BEFORE starting so they actually constrain the
+        # crawl (previously max_depth / max_crawl_duration were validated and
+        # then silently never applied).
+        if max_depth:
+            self.spider_set_option("MaxDepth", str(int(max_depth)))
+        if max_duration_seconds:
+            self.spider_set_option("MaxDuration", str(int(max_duration_seconds)))
         data = self._call(
             "spider",
             "scan",
@@ -204,17 +229,18 @@ class ZapClient:
                 "recurse": "true" if recurse else "false",
             },
         )
-        return int(data.get("scan") or 0)
+        try:
+            scan_id = int(data.get("scan"))
+        except (TypeError, ValueError) as exc:
+            raise ZapError("ZAP returned an invalid spider scan id") from exc
+        if scan_id < 0:
+            raise ZapError("ZAP returned an invalid spider scan id")
+        return scan_id
 
     def spider_status(self, scan_id: int) -> int:
-        try:
-            data = self._view("spider", "status", {"scanId": str(scan_id)})
-        except ZapError:
-            return 100
-        try:
-            return int(str(data.get("status", "0")).rstrip("%"))
-        except (TypeError, ValueError):
-            return 100
+        """Return validated progress; API/malformed statuses fail closed."""
+        data = self._view("spider", "status", {"scanId": str(scan_id)})
+        return _validated_percent(data, "spider")
 
     def spider_results(self, scan_id: int) -> List[str]:
         try:
@@ -242,11 +268,32 @@ class ZapClient:
         self._call("ajaxSpider", "scan", {"url": target})
 
     def ajax_spider_status(self) -> str:
+        data = self._view("ajaxSpider", "status")
+        status = data.get("status")
+        if not isinstance(status, str) or status.lower() not in {
+            "running", "stopped", "finished"
+        }:
+            raise ZapError("ZAP AJAX Spider returned an unknown status")
+        return status.lower()
+
+    def ajax_spider_results(self) -> List[str]:
+        """Return the URLs the AJAX Spider discovered."""
+
         try:
-            data = self._view("ajaxSpider", "status")
+            data = self._view("ajaxSpider", "results")
         except ZapError:
-            return "stopped"
-        return str(data.get("status", "stopped"))
+            return []
+        results = data.get("results")
+        if isinstance(results, list):
+            urls: List[str] = []
+            for entry in results:
+                url = _ajax_result_url(entry)
+                if url and url not in urls:
+                    urls.append(url)
+            return urls
+        if isinstance(results, str):
+            return [results]
+        return []
 
     def ajax_spider_stop(self) -> None:
         try:
@@ -283,14 +330,15 @@ class ZapClient:
     # ------------------------------------------------------------------
 
     def pscan_records_to_scan(self) -> int:
+        data = self._view("pscan", "recordsToScan")
+        value = data.get("recordsToScan")
         try:
-            data = self._view("pscan", "recordsToScan")
-        except ZapError:
-            return 0
-        try:
-            return int(data.get("recordsToScan") or 0)
-        except (TypeError, ValueError):
-            return 0
+            count = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ZapError("ZAP passive scanner returned an invalid queue count") from exc
+        if count < 0 or isinstance(value, bool) or str(count) != str(value).strip():
+            raise ZapError("ZAP passive scanner returned an invalid queue count")
+        return count
 
     def enable_all_passive_scanners(self) -> None:
         try:
@@ -314,17 +362,17 @@ class ZapClient:
 
     def ascan_scan(self, target: str) -> int:
         data = self._call("ascan", "scan", {"url": target, "recurse": "true"})
-        return int(data.get("scan") or 0)
+        try:
+            scan_id = int(data.get("scan"))
+        except (TypeError, ValueError) as exc:
+            raise ZapError("ZAP returned an invalid active scan id") from exc
+        if scan_id < 0:
+            raise ZapError("ZAP returned an invalid active scan id")
+        return scan_id
 
     def ascan_status(self, scan_id: int) -> int:
-        try:
-            data = self._view("ascan", "status", {"scanId": str(scan_id)})
-        except ZapError:
-            return 100
-        try:
-            return int(str(data.get("status", "0")).rstrip("%"))
-        except (TypeError, ValueError):
-            return 100
+        data = self._view("ascan", "status", {"scanId": str(scan_id)})
+        return _validated_percent(data, "active scanner")
 
     def ascan_stop(self, scan_id: int) -> None:
         try:
@@ -420,6 +468,32 @@ def _safe_json(body: str) -> Any:
         return {"message": body[:500]}
 
 
+def _ajax_result_url(entry: Any) -> Optional[str]:
+    """Extract the URL from one ``ajaxSpider/view/results`` entry.
+
+    ZAP returns message objects (request/response metadata), not plain URL
+    strings. The URL is the target of the request line in ``requestHeader``
+    (e.g. ``GET http://host/path HTTP/1.1``). Plain strings are still
+    accepted for older/newer ZAP versions that return URLs directly.
+    """
+
+    if isinstance(entry, str):
+        return entry.strip() or None
+    if not isinstance(entry, dict):
+        return None
+    for key in ("url", "requestHeader", "requestheader"):
+        value = entry.get(key)
+        if not isinstance(value, str):
+            continue
+        if key == "url":
+            return value.strip() or None
+        first_line = value.splitlines()[0] if value else ""
+        parts = first_line.split()
+        if len(parts) >= 2 and parts[1].startswith(("http://", "https://")):
+            return parts[1]
+    return None
+
+
 def _error_code(resp: "ZapResponse") -> Optional[str]:
     """Return the ZAP JSON error ``code`` for a (typically 400) response."""
 
@@ -435,3 +509,19 @@ def get_client(api_url: Optional[str] = None, api_key: Optional[str] = None) -> 
     """Return a client bound to the configured (or supplied) ZAP endpoint."""
 
     return ZapClient(api_url=api_url, api_key=api_key)
+
+
+def _validated_percent(data: Dict[str, Any], phase: str) -> int:
+    value = data.get("status")
+    if isinstance(value, bool):
+        raise ZapError(f"ZAP {phase} returned a malformed progress value")
+    text = str(value).strip()
+    if text.endswith("%"):
+        text = text[:-1]
+    try:
+        progress = int(text)
+    except (TypeError, ValueError) as exc:
+        raise ZapError(f"ZAP {phase} returned a malformed progress value") from exc
+    if not 0 <= progress <= 100:
+        raise ZapError(f"ZAP {phase} returned progress outside 0-100")
+    return progress

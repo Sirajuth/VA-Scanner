@@ -33,7 +33,7 @@ from app.services import zap_url_scope
 from app.services.dispatch_service import dispatch_job
 from app.services.nmap_service import resolve_campaign_target
 from app.services.target_scope import validate_nmap_target
-from app.services.validators import classify_target
+from app.services.validators import classify_target, require_scan_authorization
 
 
 NMAP = "nmap"
@@ -53,6 +53,8 @@ SCANNER_LABELS = {
 ADHOC_CAMPAIGN_NAMES = {
     "Ad-hoc Nmap Scans",
     "Ad-hoc Nuclei Scans",
+    # Legacy ZAP-only container (created by an older ZAP flow).
+    "Ad-hoc ZAP Scans",
     "Individual Assessments",
 }
 
@@ -204,6 +206,10 @@ def create_jobs_for_plan(
     from app.services.zap_profiles import normalize_zap_config
     from app.services.zap_service import create_zap_job
 
+    # Explicit authorization is required before ANY job is created or
+    # dispatched, for every scanner (never only the Nmap branch).
+    require_scan_authorization(authorization_acknowledged)
+
     campaign_target = db.get(CampaignTarget, campaign_target_id)
     if campaign_target is None:
         return [], [f"Campaign target {campaign_target_id} not found"]
@@ -213,10 +219,15 @@ def create_jobs_for_plan(
     cfg: Dict[str, Any] = dict(config or {})
 
     for scanner_type in scanners:
+        # Independent configuration copy per scanner. ``cfg`` is shared input and
+        # is only ever read: a scanner-specific adjustment (e.g. the ZAP
+        # passive-only fallback) must never leak into the next scanner in the
+        # loop, otherwise the result depends on scanner ordering.
+        scanner_cfg: Dict[str, Any] = dict(cfg)
         try:
             if scanner_type == NMAP:
                 prepared, prep_errors = validate_scan_request(
-                    campaign_target, profile, cfg, authorization_acknowledged
+                    campaign_target, profile, scanner_cfg, authorization_acknowledged
                 )
                 if prepared is None:
                     errors.append(f"nmap: {'; '.join(prep_errors)}")
@@ -224,21 +235,33 @@ def create_jobs_for_plan(
                 job = create_nmap_job(db, prepared, actor=actor)
             elif scanner_type == NUCLEI:
                 prepared, prep_errors = validate_nuclei_scan_request(
-                    campaign_target, profile, cfg, authorization_acknowledged
+                    campaign_target, profile, scanner_cfg, authorization_acknowledged
                 )
                 if prepared is None:
                     errors.append(f"nuclei: {'; '.join(prep_errors)}")
                     continue
                 job = create_nuclei_job(db, prepared, actor=actor)
             elif scanner_type == ZAP:
-                normalized, _norm_errors, _warnings = normalize_zap_config(profile, cfg)
+                normalized, norm_errors, _warnings = normalize_zap_config(
+                    profile, scanner_cfg
+                )
+                if norm_errors:
+                    # An invalid ZAP configuration must never create a ZAP job,
+                    # and its reasons must reach the caller instead of being
+                    # silently discarded. The other scanners still run.
+                    errors.append(f"zap: {'; '.join(norm_errors)}")
+                    continue
                 if normalized.get("enable_active_scan") and not active_scan_confirmed:
                     # Fall back to passive-only rather than refusing the whole
-                    # assessment: active scanning stays strictly opt-in.
-                    cfg = {**cfg, "enable_active_scan": False}
-                    normalized = {**normalized, "enable_active_scan": False}
+                    # assessment: active scanning stays strictly opt-in. Applied
+                    # to this scanner's copy only.
+                    scanner_cfg = {
+                        **scanner_cfg,
+                        "enable_active_scan": False,
+                        "scan_mode": "passive",
+                    }
                 prepared, prep_errors = validate_zap_request(
-                    campaign_target, profile, cfg, authorization_acknowledged
+                    campaign_target, profile, scanner_cfg, authorization_acknowledged
                 )
                 if prepared is None:
                     errors.append(f"zap: {'; '.join(prep_errors)}")
@@ -250,7 +273,7 @@ def create_jobs_for_plan(
                     campaign_target_id=campaign_target.id,
                     scanner_type=scanner_type,
                     profile=profile,
-                    config=cfg,
+                    config=scanner_cfg,
                 )
         except Exception:  # pragma: no cover - defensive per-scanner guard
             # Detailed diagnostics stay in the server log. The API caller gets a
@@ -397,6 +420,9 @@ def resolve_manual_target(
         .where(
             AssessmentCampaign.name == INDIVIDUAL_CAMPAIGN_NAME,
             func.lower(CampaignTarget.target) == value.lower(),
+            # An archived assessment is not reused: a new run of the same value
+            # creates a fresh assessment instead of silently reviving it.
+            CampaignTarget.archived_at.is_(None),
         )
     )
     if existing is not None:

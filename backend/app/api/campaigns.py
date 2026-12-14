@@ -4,7 +4,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -50,6 +50,19 @@ def _target_count_subquery():
     )
 
 
+def _exclude_synthetic_campaigns(statement):
+    """Hide ad-hoc/individual container campaigns from user-facing listings.
+
+    These containers exist only to scope individual assessments; they are not
+    user-created campaigns and must never appear in the campaign list or its
+    counts. Genuine campaigns are unaffected.
+    """
+
+    from app.services.scan_orchestration import ADHOC_CAMPAIGN_NAMES
+
+    return statement.where(AssessmentCampaign.name.notin_(list(ADHOC_CAMPAIGN_NAMES)))
+
+
 def _check_status_transition(current: str, target: str) -> None:
     allowed = _STATUS_TRANSITIONS.get(current, {current})
     if target not in allowed:
@@ -90,10 +103,38 @@ def _serialize_campaign(campaign: AssessmentCampaign) -> CampaignResponse:
 def _create_inline_targets(
     db: Session, campaign: AssessmentCampaign, entries: list[CampaignTargetIn]
 ) -> list[CampaignTarget]:
-    """Persist campaign targets supplied inline at creation time."""
+    """Persist campaign targets supplied inline at creation time.
+
+    Value-based targets are integrated with the Asset registry: each is matched
+    against existing Assets (by name or canonical target identity) and only
+    unmatched targets create a new Asset, associated with its CampaignTarget.
+    Runs entirely inside the caller's transaction.
+    """
+
+    from app.services.asset_registry import resolve_assets_for_targets
 
     targets: list[CampaignTarget] = []
     seen: set[str] = set()
+
+    # Value-based entries participate in Asset auto-registration. Validate every
+    # entry FIRST so a malformed target cannot leave partially-created Assets
+    # behind: resolution/creation only starts once all targets are known-good.
+    value_entries = [e for e in entries if e.asset_id is None]
+    for entry in value_entries:
+        ok, message = validate_target_info(entry.target, campaign.assessment_type)
+        if not ok:
+            raise api_error(422, message)
+
+    asset_map: dict[tuple[str, str], Asset] = {}
+    if value_entries:
+        # Serialize concurrent campaign creations so two simultaneous
+        # submissions of the same target cannot each create a new Asset. The
+        # advisory lock is transaction-scoped and released at commit/rollback.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('asset_registry'))"))
+        asset_map = resolve_assets_for_targets(
+            db, ((e.title, e.target) for e in value_entries)
+        )
+
     for entry in entries:
         if entry.asset_id is not None:
             asset = db.get(Asset, entry.asset_id)
@@ -106,25 +147,22 @@ def _create_inline_targets(
                     f"Asset {asset.identifier} is already in the payload",
                 )
             seen.add(key)
-            title = entry.title
-            target = asset.identifier
+            asset_id = asset.id
+            target_value = asset.identifier
         else:
-            ok, message = validate_target_info(entry.target, campaign.assessment_type)
-            if not ok:
-                raise api_error(422, message)
             key = canonical_target_key(entry.target)
             if key in seen:
                 raise api_error(422, f"Duplicate target: {entry.target}")
             seen.add(key)
-            title = entry.title
-            target = entry.target
+            asset_id = asset_map[(entry.title, entry.target)].id
+            target_value = entry.target
 
         targets.append(
             CampaignTarget(
                 campaign_id=campaign.id,
-                asset_id=entry.asset_id,
-                title=title,
-                target=target,
+                asset_id=asset_id,
+                title=entry.title,
+                target=target_value,
                 status=entry.status,
                 scanner_profiles=entry.scanner_profiles,
                 position=len(targets),
@@ -194,8 +232,12 @@ def list_campaigns(
     }:
         raise api_error(422, "invalid assessment_type filter")
 
-    statement = select(AssessmentCampaign, _target_count_subquery())
-    count_statement = select(func.count(AssessmentCampaign.id))
+    statement = _exclude_synthetic_campaigns(
+        select(AssessmentCampaign, _target_count_subquery())
+    )
+    count_statement = _exclude_synthetic_campaigns(
+        select(func.count(AssessmentCampaign.id))
+    )
     if status_filter:
         statement = statement.where(AssessmentCampaign.status == status_filter)
         count_statement = count_statement.where(AssessmentCampaign.status == status_filter)

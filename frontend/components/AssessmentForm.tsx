@@ -301,7 +301,7 @@ export default function AssessmentForm() {
         <section className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm">
           <h3 className="mb-2 text-sm font-semibold text-blue-900">Target review</h3>
           {previewing ? (
-            <p className="-blue-700">Detecting target type and applicable scanners…</p>
+            <p className="text-blue-700">Detecting target type and applicable scanners…</p>
           ) : activeTarget && preview ? (
             <dl className="grid gap-2 sm:grid-cols-2">
               <div><dt className="text-xs text-blue-700">Name</dt><dd className="font-medium text-blue-950">{activeTarget.name}</dd></div>
@@ -319,7 +319,8 @@ export default function AssessmentForm() {
           Scan profile
           <select value={profile} onChange={(e) => setProfile(e.target.value)} className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm font-normal">
             <option value="quick">Quick</option>
-            <option value="full">Full</option>
+            <option value="standard">Standard</option>
+            <option value="comprehensive">Comprehensive</option>
           </select>
         </label>
       </section>
@@ -352,7 +353,16 @@ export default function AssessmentForm() {
               <span key={scanner} className="rounded bg-green-100 px-2 py-0.5 text-green-800">{SCANNER_LABELS[scanner] || scanner}</span>
             ))}
           </div>
-          {result.errors.length > 0 && <p className="mt-2 text-yellow-800">Some scanner jobs could not be created. Review the assessment details.</p>}
+          {result.errors.length > 0 && (
+            <div className="mt-2 text-yellow-800">
+              <p>Some scanner jobs could not be created:</p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {result.errors.map((message) => (
+                  <li key={message}>{message}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <Link href={`/individual/${result.assessment_id}`} className="mt-3 inline-flex rounded bg-green-700 px-3 py-2 font-medium text-white hover:bg-green-800">
             Monitor assessment
           </Link>

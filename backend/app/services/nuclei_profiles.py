@@ -208,15 +208,8 @@ def template_exists(template_id: str) -> Optional[bool]:
     root = Path(settings.NUCLEI_TEMPLATE_DIR)
     if not root.is_dir():
         return None
-    matches = list(root.rglob(f"**/{template_id}.yaml")) or list(
-        root.rglob(f"**/{template_id}.yml")
-    )
-    return bool(matches)
+    return template_id in {p.stem for p in root.rglob("*.yaml")}
 
-
-# ---------------------------------------------------------------------------
-# Normalisation
-# ---------------------------------------------------------------------------
 
 PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     PROFILE_QUICK: {
@@ -226,10 +219,14 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "excluded_template_ids": [],
         "rate_limit": settings.NUCLEI_DEFAULT_RATE_LIMIT,
         "concurrency": settings.NUCLEI_DEFAULT_CONCURRENCY,
+        # Job wall-clock budget. Quick keeps the FULL template set (no coverage
+        # is sacrificed); the budget reflects how long a complete run can
+        # legitimately take so it is not killed mid-scan.
         "timeout_seconds": min(
             settings.NUCLEI_DEFAULT_TIMEOUT_SECONDS,
             settings.NUCLEI_QUICK_MAX_TIMEOUT_SECONDS,
         ),
+        "request_timeout_seconds": settings.NUCLEI_PER_REQUEST_TIMEOUT_SECONDS,
         "retries": 1,
     },
     PROFILE_STANDARD: {
@@ -240,6 +237,7 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "rate_limit": settings.NUCLEI_DEFAULT_RATE_LIMIT,
         "concurrency": settings.NUCLEI_DEFAULT_CONCURRENCY,
         "timeout_seconds": settings.NUCLEI_DEFAULT_TIMEOUT_SECONDS,
+        "request_timeout_seconds": settings.NUCLEI_PER_REQUEST_TIMEOUT_SECONDS,
         "retries": 1,
     },
     PROFILE_COMPREHENSIVE: {
@@ -250,6 +248,7 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "rate_limit": min(150, settings.NUCLEI_MAX_RATE_LIMIT),
         "concurrency": min(10, settings.NUCLEI_MAX_CONCURRENCY),
         "timeout_seconds": settings.NUCLEI_DEFAULT_TIMEOUT_SECONDS,
+        "request_timeout_seconds": settings.NUCLEI_PER_REQUEST_TIMEOUT_SECONDS,
         "retries": 2,
     },
     PROFILE_CUSTOM: {
@@ -260,8 +259,10 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "rate_limit": settings.NUCLEI_DEFAULT_RATE_LIMIT,
         "concurrency": settings.NUCLEI_DEFAULT_CONCURRENCY,
         "timeout_seconds": settings.NUCLEI_DEFAULT_TIMEOUT_SECONDS,
+        "request_timeout_seconds": settings.NUCLEI_PER_REQUEST_TIMEOUT_SECONDS,
         "retries": 1,
     },
+
 }
 
 
@@ -356,10 +357,18 @@ def normalize_nuclei_config(
     allowed = set(SCAN_PROFILES[profile_key]["allowed_overrides"])
     for key in raw:
         if key not in allowed:
-            warnings.append(
-                f"Option '{key}' is not permitted for the {profile_key} profile and "
-                "was ignored."
-            )
+            defaults = PROFILE_DEFAULTS[profile_key]
+            if key in defaults:
+                # The value IS applied -- it comes from the profile default.
+                warnings.append(
+                    f"Option '{key}' cannot be overridden for the {profile_key} "
+                    f"profile; the profile default ({defaults[key]!r}) was used."
+                )
+            else:
+                warnings.append(
+                    f"Option '{key}' is not recognised for the {profile_key} "
+                    "profile and was ignored."
+                )
 
     def permitted(key: str) -> bool:
         return key in allowed
@@ -536,19 +545,36 @@ def build_nuclei_argv(
 
     excluded = normalized.get("excluded_template_ids") or []
     if excluded:
-        argv.extend(["-etags", ",".join(excluded)])
+        # ``-etags`` takes TAGS, never template IDs: passing IDs there silently
+        # excluded nothing because a template ID is not a tag. The Nuclei option
+        # that drops templates by ID is ``-eid`` / ``-exclude-id`` (verified
+        # against Nuclei v3.11.1 ``nuclei -h``). ``-et`` / ``-exclude-templates``
+        # is path-based, so it must not be used with bare IDs.
+        for template_id in excluded:
+            argv.extend(["-eid", template_id])
 
     # Always exclude blocked tags as a defence-in-depth measure, regardless of
     # the requested profile, so an operator cannot accidentally enable them.
-    always_exclude = ",".join(BLOCKED_TEMPLATE_TAGS)
-    argv.extend(["-etags", always_exclude])
+    # Kept on its own flag so user template-ID exclusions and the blocked-tag
+    # policy never overwrite each other (Nuclei keeps only the last occurrence
+    # of a repeated flag).
+    argv.extend(["-etags", ",".join(BLOCKED_TEMPLATE_TAGS)])
 
     argv.extend(["-rate-limit", str(int(normalized.get("rate_limit", 100)))])
     argv.extend(["-c", str(int(normalized.get("concurrency", 5)))])
     retries = int(normalized.get("retries", 1))
     if retries > 0:
         argv.extend(["-retries", str(retries)])
-    argv.extend(["-timeout", str(int(normalized.get("timeout_seconds", 900)))])
+    # ``-timeout`` is Nuclei's PER-REQUEST timeout (how long ONE HTTP request
+    # may take). It is deliberately NOT the job wall-clock budget, which is
+    # enforced separately by the worker. Conflating the two caused healthy,
+    # progressing scans to be killed at the job budget.
+    argv.extend(
+        [
+            "-timeout",
+            str(int(normalized.get("request_timeout_seconds", settings.NUCLEI_PER_REQUEST_TIMEOUT_SECONDS))),
+        ]
+    )
     # No interactive prompts, no update during a scan.
     argv.extend(["-no-interactsh", "-duc", "-disable-update-check"])
     return argv, warnings

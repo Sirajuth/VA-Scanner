@@ -101,6 +101,36 @@ def test_https_url_is_web_application_nuclei_zap():
     assert r["nuclei"] and r["zap"] and not r["nmap"]
 
 
+# An explicit http(s):// scheme MUST classify as a Web Application even when
+# the host component is an IPv4 address. A bare IPv4 remains Host/Network.
+def test_http_url_with_ipv4_is_web_application():
+    r = _applicable("http://192.0.2.10")
+    assert r["nuclei"] and r["zap"] and not r["nmap"]
+
+
+def test_https_url_with_ipv4_is_web_application():
+    r = _applicable("https://192.0.2.10")
+    assert r["nuclei"] and r["zap"] and not r["nmap"]
+
+
+def test_bare_ipv4_remains_host_network_despite_url_forms():
+    # The scheme-less IPv4 never becomes a web target, and the two explicit
+    # scheme forms of the SAME address stay distinct from the bare IP.
+    from app.services.scan_orchestration import classify_assessment_target
+
+    assert classify_assessment_target("192.0.2.10")[0] == "host_network"
+    assert classify_assessment_target("http://192.0.2.10")[0] == "web_application"
+    assert classify_assessment_target("https://192.0.2.10")[0] == "web_application"
+
+
+def test_explicit_scheme_is_preserved_not_upgraded():
+    # The original scheme must survive normalisation (no http->https upgrade).
+    from app.services.scan_orchestration import classify_assessment_target
+
+    assert classify_assessment_target("http://192.0.2.10")[1] == "http://192.0.2.10"
+    assert classify_assessment_target("https://192.0.2.10")[1] == "https://192.0.2.10"
+
+
 def test_dns_resolution_does_not_change_web_classification():
     # A domain that resolves to an IP is still a web application. Classification
     # is based on the original target text, never on resolution.

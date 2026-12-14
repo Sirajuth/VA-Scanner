@@ -25,6 +25,23 @@ PROFILE_CUSTOM = "custom"
 SCAN_MODE_PASSIVE = "passive"
 SCAN_MODE_ACTIVE = "active"
 
+# Plain-language meaning of each scan mode, used by the API/UI so the mode a
+# user sees always matches what ZAP actually does:
+#   * passive: spider/AJAX crawl + passive analysis. Requests are sent to the
+#     target (the crawl), but no attack payloads are injected.
+#   * active:  the crawl plus ZAP's active (attack) scanner, which sends attack
+#     payloads to every discovered endpoint.
+SCAN_MODE_DESCRIPTIONS: Dict[str, str] = {
+    SCAN_MODE_PASSIVE: (
+        "Passive: crawls the target (spider/AJAX spider) and inspects the "
+        "responses it receives. No attack payloads are sent."
+    ),
+    SCAN_MODE_ACTIVE: (
+        "Active: crawls the target, then sends controlled attack payloads to "
+        "discovered endpoints using the conservative active-scan policy."
+    ),
+}
+
 SCAN_PROFILES: Dict[str, Dict[str, Any]] = {
     PROFILE_QUICK: {
         "label": "Quick",
@@ -33,7 +50,10 @@ SCAN_PROFILES: Dict[str, Dict[str, Any]] = {
             "limits and passive analysis only. No active (attack) scanning."
         ),
         "min_timeout_seconds": 60,
-        "max_timeout_seconds": settings.ZAP_QUICK_MAX_TIMEOUT_SECONDS,
+        "max_timeout_seconds": min(
+            settings.ZAP_QUICK_MAX_TIMEOUT_SECONDS,
+            settings.ZAP_EXECUTION_TIMEOUT_SECONDS,
+        ),
         "default_scan_mode": SCAN_MODE_PASSIVE,
         "allows_active": False,
         "allowed_overrides": (
@@ -50,7 +70,10 @@ SCAN_PROFILES: Dict[str, Dict[str, Any]] = {
             "optional, explicitly authorized controlled active scan."
         ),
         "min_timeout_seconds": 60,
-        "max_timeout_seconds": settings.ZAP_MAX_TIMEOUT_SECONDS,
+        "max_timeout_seconds": min(
+            settings.ZAP_MAX_TIMEOUT_SECONDS,
+            settings.ZAP_EXECUTION_TIMEOUT_SECONDS,
+        ),
         "default_scan_mode": SCAN_MODE_PASSIVE,
         "allows_active": True,
         "allowed_overrides": (
@@ -71,7 +94,10 @@ SCAN_PROFILES: Dict[str, Dict[str, Any]] = {
             "and a controlled active scan after explicit authorization."
         ),
         "min_timeout_seconds": 120,
-        "max_timeout_seconds": settings.ZAP_MAX_TIMEOUT_SECONDS,
+        "max_timeout_seconds": min(
+            settings.ZAP_MAX_TIMEOUT_SECONDS,
+            settings.ZAP_EXECUTION_TIMEOUT_SECONDS,
+        ),
         "default_scan_mode": SCAN_MODE_PASSIVE,
         "allows_active": True,
         "allowed_overrides": (
@@ -95,7 +121,10 @@ SCAN_PROFILES: Dict[str, Dict[str, Any]] = {
             "calls and command-line arguments are never accepted."
         ),
         "min_timeout_seconds": 60,
-        "max_timeout_seconds": settings.ZAP_MAX_TIMEOUT_SECONDS,
+        "max_timeout_seconds": min(
+            settings.ZAP_MAX_TIMEOUT_SECONDS,
+            settings.ZAP_EXECUTION_TIMEOUT_SECONDS,
+        ),
         "default_scan_mode": SCAN_MODE_PASSIVE,
         "allows_active": True,
         "allowed_overrides": (
@@ -166,6 +195,7 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "timeout_seconds": min(
             settings.ZAP_DEFAULT_TIMEOUT_SECONDS,
             settings.ZAP_QUICK_MAX_TIMEOUT_SECONDS,
+            settings.ZAP_EXECUTION_TIMEOUT_SECONDS,
         ),
     },
     PROFILE_STANDARD: {
@@ -179,7 +209,7 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "max_active_scan_duration_seconds": settings.ZAP_MAX_ACTIVE_SCAN_DURATION_SECONDS,
         "max_ajax_duration_seconds": settings.ZAP_MAX_AJAX_CRAWL_DURATION_SECONDS,
         "request_rate": DEFAULT_REQUEST_RATE,
-        "timeout_seconds": settings.ZAP_DEFAULT_TIMEOUT_SECONDS,
+        "timeout_seconds": min(settings.ZAP_DEFAULT_TIMEOUT_SECONDS, settings.ZAP_EXECUTION_TIMEOUT_SECONDS),
     },
     PROFILE_COMPREHENSIVE: {
         "scan_mode": SCAN_MODE_PASSIVE,
@@ -192,7 +222,7 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "max_active_scan_duration_seconds": settings.ZAP_MAX_ACTIVE_SCAN_DURATION_SECONDS,
         "max_ajax_duration_seconds": settings.ZAP_MAX_AJAX_CRAWL_DURATION_SECONDS,
         "request_rate": DEFAULT_REQUEST_RATE,
-        "timeout_seconds": settings.ZAP_MAX_TIMEOUT_SECONDS,
+        "timeout_seconds": min(settings.ZAP_MAX_TIMEOUT_SECONDS, settings.ZAP_EXECUTION_TIMEOUT_SECONDS),
     },
     PROFILE_CUSTOM: {
         "scan_mode": SCAN_MODE_PASSIVE,
@@ -205,13 +235,25 @@ PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "max_active_scan_duration_seconds": settings.ZAP_MAX_ACTIVE_SCAN_DURATION_SECONDS,
         "max_ajax_duration_seconds": settings.ZAP_MAX_AJAX_CRAWL_DURATION_SECONDS,
         "request_rate": DEFAULT_REQUEST_RATE,
-        "timeout_seconds": settings.ZAP_DEFAULT_TIMEOUT_SECONDS,
+        "timeout_seconds": min(settings.ZAP_DEFAULT_TIMEOUT_SECONDS, settings.ZAP_EXECUTION_TIMEOUT_SECONDS),
     },
 }
 
 
 def blocked_active_scanner_ids() -> Tuple[str, ...]:
     return BLOCKED_ACTIVE_SCANNER_IDS
+
+
+def describe_scan_mode(scan_mode: str, enable_active_scan: bool) -> str:
+    """Return the effective, plain-language mode for a normalised config.
+
+    A config is only ever ACTIVE when both the mode and the explicit flag agree
+    (``normalize_zap_config`` guarantees this), so the label can never claim
+    active scanning that will not happen -- or hide one that will.
+    """
+
+    effective = SCAN_MODE_ACTIVE if (scan_mode == SCAN_MODE_ACTIVE and enable_active_scan) else SCAN_MODE_PASSIVE
+    return SCAN_MODE_DESCRIPTIONS[effective]
 
 
 def _as_bool(value: Any, name: str, errors: List[str], default: bool) -> bool:
@@ -343,7 +385,10 @@ def normalize_zap_config(
             errors,
             int(normalized["timeout_seconds"]),
             int(profile_info["min_timeout_seconds"]),
-            int(profile_info["max_timeout_seconds"]),
+            min(
+                min(int(profile_info["max_timeout_seconds"]), int(settings.ZAP_EXECUTION_TIMEOUT_SECONDS)),
+                int(settings.ZAP_EXECUTION_TIMEOUT_SECONDS),
+            ),
         )
     if "max_crawl_duration_seconds" in raw and permitted("max_crawl_duration_seconds"):
         normalized["max_crawl_duration_seconds"] = _as_int(

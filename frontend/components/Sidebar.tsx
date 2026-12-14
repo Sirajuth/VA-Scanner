@@ -26,8 +26,19 @@ const navItems: NavItem[] = [
 export default function Sidebar() {
   const pathname = usePathname()
 
-  const isActive = (href: string) =>
-    href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(href + "/")
+  // A route is active when it matches the current path exactly, or when the
+  // current path is nested under it. Crucially, an EXACT match anywhere wins
+  // over a prefix match: `/knowledge-base/correlation` must highlight only
+  // "Finding Correlation", never "Knowledge Base" as well.
+  const isActive = (href: string) => {
+    if (href === "/") return pathname === "/"
+    if (pathname === href) return true
+    const isPrefix = pathname.startsWith(href + "/")
+    if (!isPrefix) return false
+    // Prefix match only applies if no other nav item matches the path exactly.
+    const exactElsewhere = navItems.some((item) => item.href === pathname)
+    return !exactElsewhere
+  }
 
   return (
     // Fixed/sticky sidebar: it stays put while the main content scrolls, and

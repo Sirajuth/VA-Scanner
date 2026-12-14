@@ -1,7 +1,6 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import Link from "next/link"
 import { api } from "@/app/api"
 import DashboardShell from "@/components/DashboardShell"
 import BackButton from "@/components/BackButton"
@@ -130,10 +129,6 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
 
   return (
     <DashboardShell title={report ? report.name : "Report"} description="Report detail, summary, and downloads.">
-      <div className="mb-4">
-        <Link href="/reports" className="text-sm text-blue-600 hover:underline">&larr; Back to Reports</Link>
-      </div>
-
       {error && (
         <div className="mb-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>
       )}

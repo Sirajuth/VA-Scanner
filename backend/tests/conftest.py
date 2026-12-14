@@ -17,7 +17,7 @@ from app.db.session import get_db
 from app.models.base import Base
 import app.models  # noqa: F401 — register all tables on Base.metadata
 
-TEST_DB_URL = "postgresql+psycopg2://va_scanner:va_scanner_dev@postgres:5432/va_scanner_test"
+TEST_DB_URL = "postgresql+psycopg2://va_scanner:va_scanner_dev@127.0.0.1:5432/va_scanner_test"
 
 
 @pytest.fixture(scope="session")

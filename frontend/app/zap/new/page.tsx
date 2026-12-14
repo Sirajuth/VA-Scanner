@@ -206,7 +206,9 @@ export default function NewZapScanPage() {
                   <div className="font-medium text-gray-900">{p.label}</div>
                   <div className="mt-1 text-xs text-gray-600">{p.description}</div>
                   <div className="mt-2 text-xs text-gray-500">
-                    {p.allows_active ? "Active optional" : "Passive only"} · max{" "}
+                    {p.allows_active
+                      ? "Passive crawl + analysis by default · active opt-in"
+                      : "Passive crawl + analysis only"} · max{" "}
                     {Math.round(p.max_timeout_seconds / 60)} min
                   </div>
                 </button>
@@ -410,7 +412,9 @@ export default function NewZapScanPage() {
             disabled={!canStart}
             className="w-full rounded-md bg-green-600 px-4 py-3 text-sm font-medium text-white hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {starting ? "Starting…" : `Start ZAP scan (${effectiveActive ? "Active" : "Passive"})`}
+            {starting
+              ? "Starting…"
+              : `Start ZAP scan (${effectiveActive ? "crawl + active attack" : "crawl + passive analysis"})`}
           </button>
           {error && (
             <div className="rounded border border-red-200 bg-red-50 p-3 text-xs text-red-700">

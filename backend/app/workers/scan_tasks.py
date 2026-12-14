@@ -71,46 +71,6 @@ class SafeTestAdapter:
         }
 
 
-def _get_active_count(db: Session, scanner_type: Optional[str] = None) -> int:
-    statement = select(func.count(ScanJob.id)).where(
-        ScanJob.status.in_([ScanJobStatus.QUEUED, ScanJobStatus.RUNNING])
-    )
-    if scanner_type:
-        statement = statement.where(ScanJob.scanner_type == scanner_type)
-    return int(db.scalar(statement) or 0)
-
-
-def _acquire_slot(db: Session, scanner_type: str) -> bool:
-    """Resource-aware admission control using PostgreSQL as authority."""
-
-    global_limit = int(settings.MAX_ACTIVE_TARGETS)
-    scanner_limit = {
-        "nmap": int(settings.NMAP_WORKER_CONCURRENCY),
-        "nuclei": int(settings.NUCLEI_WORKER_CONCURRENCY),
-        "zap": int(settings.ZAP_WORKER_CONCURRENCY),
-    }.get(scanner_type.lower(), 1)
-
-    # Count only jobs actively running (queued may be waiting on slot)
-    active = int(
-        db.scalar(
-            select(func.count(ScanJob.id)).where(
-                ScanJob.status == ScanJobStatus.RUNNING
-            )
-        )
-        or 0
-    )
-    scanner_active = int(
-        db.scalar(
-            select(func.count(ScanJob.id)).where(
-                ScanJob.status == ScanJobStatus.RUNNING,
-                ScanJob.scanner_type == scanner_type,
-            )
-        )
-        or 0
-    )
-    return active < global_limit and scanner_active < scanner_limit
-
-
 # --- Nmap execution helpers -------------------------------------------------
 
 
@@ -180,6 +140,9 @@ def _zap_progress_heartbeat(job_id: uuid.UUID):
             if job is not None and job.status == ScanJobStatus.RUNNING:
                 text = progress_text or f"Scanning ({int(elapsed)}s)"
                 job.progress_state = text[:64]
+                # Updated timestamp is the durable liveness lease used by the
+                # cleanup reconciler after worker loss.
+                job.updated_at = utcnow()
                 session.commit()
         except Exception:  # pragma: no cover - transient DB error
             session.rollback()
@@ -279,6 +242,22 @@ def execute_scan_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         job = db.get(ScanJob, uuid.UUID(str(job_id)))
         if job is None:
             return {"status": "failed", "error": "job not found"}
+
+        # A job without recorded valid authorization must never execute, even
+        # if a task message was delivered out of band.
+        if job.authorization_acknowledged is not True:
+            error = (
+                "Job has no recorded authorization acknowledgement; refusing to execute"
+            )
+            add_event(db, job.id, "authorization_missing", error)
+            transition_job(
+                db,
+                job.id,
+                ScanJobStatus.FAILED,
+                message=error,
+                error_message=error,
+            )
+            return {"status": "failed", "error": error, "scan_job_id": str(job.id)}
 
         if job.status == ScanJobStatus.CANCELLED or job.cancel_requested:
             request_cancellation(db, job.id)
@@ -488,6 +467,15 @@ def execute_scan_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
                 # snapshot so state transitions read fresh row values.
                 db.expire_all()
 
+                if outcome.status == "cleanup_pending":
+                    # Do not terminalize: RUNNING holds the admission slot while
+                    # the durable cleanup record awaits reconciler confirmation.
+                    return {
+                        "status": "cleanup_pending",
+                        "error": outcome.error,
+                        "scan_job_id": str(job.id),
+                    }
+
                 if outcome.status == "cancelled":
                     add_event(
                         db, job.id, "scan_cancelled", outcome.error or "Scan cancelled"
@@ -566,6 +554,113 @@ def execute_scan_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         db.close()
 
 
+@shared_task(name="app.workers.scan_tasks.execute_zap_scan_task", bind=True)
+def execute_zap_scan_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
+    """ZAP-only queue entrypoint, isolated from shared scanner task limits."""
+    return execute_scan_task.run(task_data)
+
+
+@shared_task(name="app.workers.scan_tasks.reconcile_zap_cleanup_task")
+def reconcile_zap_cleanup_task() -> Dict[str, Any]:
+    """Retry stop verification for ZAP jobs durably marked cleanup-pending."""
+    from app.services.zap_client import ZapClient, ZapError
+    from app.services.zap_service import execution_metadata
+
+    db = SessionLocal()
+    verified = 0
+    pending = 0
+    try:
+        # Cleanup metadata is persisted on the existing job row. Inspect only
+        # stale RUNNING ZAP jobs; normal active jobs keep their lease fresh via
+        # worker heartbeats and are not reconciled by this task.
+        from datetime import timedelta
+        cutoff = utcnow() - timedelta(seconds=max(60, settings.ZAP_PROGRESS_HEARTBEAT_SECONDS * 3))
+        rows = list(db.scalars(select(ScanJob).where(
+            ScanJob.scanner_type == "zap",
+            ScanJob.status == ScanJobStatus.RUNNING,
+            ScanJob.updated_at < cutoff,
+        )))
+        client = ZapClient()
+        for job in rows:
+            cleanup = execution_metadata(job).get("zap_cleanup") or {}
+            if cleanup.get("phase") not in {"cleanup_pending", "stop_unconfirmed", "stop_requested"}:
+                continue
+            try:
+                spider_id = cleanup.get("spider_id")
+                active_id = cleanup.get("active_scan_id")
+                # ZAP reports 100 for both completed and stopped scans. After
+                # a worker interruption, that response cannot prove that our
+                # stop request terminated the scan, so only completion already
+                # observed by the original worker is accepted as verified.
+                spider_ok = spider_id is None or bool(cleanup.get("spider_completed"))
+                active_ok = active_id is None or bool(cleanup.get("active_scan_completed"))
+                ajax_ok = not cleanup.get("ajax_started") or client.ajax_spider_status() in {"stopped", "finished"}
+                if not (spider_ok and active_ok and ajax_ok):
+                    pending += 1
+                    continue
+                metadata = execution_metadata(job)
+                metadata["zap_cleanup"] = {
+                    **cleanup,
+                    "phase": "stop_verified",
+                    "termination_verified": True,
+                    "verified_at": utcnow().isoformat(),
+                }
+                job.execution_metadata_json = json.dumps(metadata, default=str)
+                # Status is intentionally kept RUNNING: reconciler cannot
+                # fabricate partial results. A retry task resumes collection.
+                job.progress_state = "ZAP stopped; persisting partial results"
+                add_event(db, job.id, "zap_stop_verified", "ZAP phases are stopped; collecting partial results", commit=False)
+                db.commit()
+                target = cleanup.get("target")
+                if not target:
+                    pending += 1
+                    continue
+                alerts = client.alerts(base_url=str(target))
+                alerts_json = json.dumps({"alerts": alerts}, default=str)
+                from app.services.zap_service import persist_alert_findings, persist_zap_artifacts
+                counts = persist_alert_findings(db, job, alerts_json, str(target))
+                persist_zap_artifacts(
+                    db, job, alerts_json=alerts_json, spider_results=[],
+                    log_lines=["Recovered after worker interruption; ZAP stop verified."],
+                )
+                metadata = execution_metadata(job)
+                cleanup = metadata.get("zap_cleanup") or cleanup
+                metadata["zap_cleanup"] = {
+                    **cleanup,
+                    "phase": "partial_results_persisted",
+                    "termination_verified": True,
+                    "results_persisted_at": utcnow().isoformat(),
+                    "findings_created": counts["findings_created"],
+                    "findings_deduplicated": counts["findings_deduplicated"],
+                }
+                job.execution_metadata_json = json.dumps(metadata, default=str)
+                db.commit()
+                from app.services.queue_service import transition_job
+                intended = cleanup.get("reason", "timeout")
+                final_status = ScanJobStatus.CANCELLED if intended == "cancelled" else ScanJobStatus.FAILED
+                transition_job(
+                    db, job.id, final_status,
+                    message="ZAP stopped; partial results persisted after worker recovery",
+                    error_message=("Scan cancelled by user request" if final_status == ScanJobStatus.CANCELLED else "ZAP execution interrupted; partial results persisted"),
+                )
+                verified += 1
+            except (ZapError, TypeError, ValueError) as exc:
+                metadata = execution_metadata(job)
+                metadata["zap_cleanup"] = {
+                    **cleanup,
+                    "phase": "stop_unconfirmed",
+                    "last_verification_error": str(exc)[:500],
+                    "last_checked_at": utcnow().isoformat(),
+                }
+                job.execution_metadata_json = json.dumps(metadata, default=str)
+                job.progress_state = "ZAP cleanup unconfirmed; slot retained"
+                db.commit()
+                pending += 1
+        return {"status": "ok", "stop_verified": verified, "cleanup_pending": pending}
+    finally:
+        db.close()
+
+
 @shared_task(name="app.workers.scan_tasks.retry_job_task")
 def retry_job_task(job_id: str) -> Dict[str, Any]:
     """Retry a failed job by creating a linked child job."""
@@ -609,50 +704,51 @@ def dispatch_queued_jobs_task() -> Dict[str, Any]:
     """Periodic dispatcher: submit queued jobs to Celery respecting slot limits.
 
     This is the transactional-outbox consumer: it moves DB-backed queued jobs
-    into the Celery queue only while the global active-job limit has headroom.
+    into the Celery queue only while admission control has headroom (global
+    ``MAX_ACTIVE_TARGETS`` plus the per-scanner limit). A job that cannot be
+    admitted stays in the outbox; the dispatcher never sleeps or blocks.
     """
 
     db = SessionLocal()
     try:
-        # Submit all outbox jobs to Celery. Celery's worker concurrency (2)
-        # enforces the global active-job limit; the dispatcher only moves
-        # outbox entries into the Celery queue.
-        pending = list(
+        from app.services.dispatch_service import dispatch_job
+
+        # Jobs that still need a slot, plus jobs that already hold one but
+        # whose Celery send failed or was never accepted.
+        candidates = list(
             db.scalars(
                 select(ScanJob)
-                .where(ScanJob.dispatch_state == "pending_dispatch")
+                .where(
+                    ScanJob.authorization_acknowledged.is_(True),
+                    ScanJob.cancel_requested.is_(False),
+                    ScanJob.status.in_([ScanJobStatus.PENDING, ScanJobStatus.QUEUED]),
+                    # "local" is a reserved-but-unsent job (e.g. created inside
+                    # a code path that did not go through the broker). It holds
+                    # a slot like any other undelivered job and must be retried,
+                    # otherwise it waits forever even with free capacity.
+                    ScanJob.dispatch_state.in_(
+                        ["pending_dispatch", "dispatch_failed", "local"]
+                    ),
+                )
                 .order_by(ScanJob.created_at)
             )
         )
-        if not pending:
+        if not candidates:
             return {"status": "empty"}
 
-        submitted = []
+        submitted = 0
+        waiting = 0
         from app.workers.celery_app import app as celery_app
 
-        for job in pending:
-            payload = {
-                "scan_job_id": str(job.id),
-                "campaign_target_id": str(job.campaign_target_id),
-                "target": job.campaign_target.target if job.campaign_target else "",
-                "adapter_type": job.scanner_type,
-                "profile": job.profile,
-                "config": json.loads(job.config_json or "{}"),
-            }
-            task_id = f"scan-job-{job.id}"
-            result = celery_app.send_task(
-                "app.workers.scan_tasks.execute_scan_task",
-                kwargs={"task_data": payload},
-                task_id=task_id,
-                queue="scans",
-            )
-            job.dispatch_state = "dispatched"
-            job.celery_task_id = str(result.id)
-            mark_queued(db, job.id, str(result.id))
-            submitted.append(str(job.id))
+        for job in candidates:
+            # dispatch_job reserves a slot atomically (advisory lock) and only
+            # sends the task when the reservation succeeded.
+            if dispatch_job(db, job, celery_app=celery_app):
+                submitted += 1
+            else:
+                waiting += 1
 
-        db.commit()
-        return {"status": "ok", "submitted": len(submitted)}
+        return {"status": "ok", "submitted": submitted, "waiting": waiting}
     finally:
         db.close()
 

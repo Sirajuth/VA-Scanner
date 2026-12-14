@@ -7,6 +7,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config import settings
 from app.models.base import Base
+from migrations.db_safety import guard_destructive, resolve_url
 from app.models import (  # noqa: F401 — ensure tables are registered in metadata
     Asset,
     AssessmentCampaign,
@@ -25,8 +26,22 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Override the URL with runtime settings so Docker and local envs work.
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
+# The single explicit URL: settings.DATABASE_URL (env var DATABASE_URL).
+# resolve_url() rejects look-alike overrides such as VA_DATABASE_URL instead of
+# silently ignoring them.
+_migration_url = resolve_url(settings.DATABASE_URL)
+
+# Refuse destructive commands (downgrade/drop) against the primary database.
+# ``cmd_opts.cmd`` is either the Alembic command function or the tuple
+# ``(function, positional_args, optional_args)`` (e.g. alembic.command.downgrade).
+_cmd = getattr(getattr(config, "cmd_opts", None), "cmd", None)
+if isinstance(_cmd, (tuple, list)) and _cmd:
+    _cmd = _cmd[0]
+_alembic_command = getattr(_cmd, "__name__", "") if callable(_cmd) else str(_cmd or "")
+if _alembic_command in {"downgrade", "drop"}:
+    guard_destructive(_migration_url, _alembic_command)
+
+config.set_main_option("sqlalchemy.url", _migration_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

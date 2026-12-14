@@ -11,9 +11,13 @@ from sqlalchemy.orm import Session
 from app.api.errors import api_error, conflict, not_found
 from app.db.session import get_db
 from app.models.asset import Asset
-from app.schemas.asset import AssetCreate, AssetResponse, AssetUpdate
+from app.schemas.asset import (
+    AssetCreate,
+    AssetResponse,
+    AssetUpdate,
+    validate_asset_identifier,
+)
 from app.schemas.common import PaginatedResponse
-from app.services.validators import validate_target_info
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -24,7 +28,7 @@ def create_asset(
 ) -> Asset:
     """Create a new asset target."""
 
-    ok, message = validate_target_info(payload.identifier, payload.asset_type)
+    ok, message = validate_asset_identifier(payload.identifier, payload.asset_type)
     if not ok:
         raise api_error(422, message)
 
@@ -105,8 +109,13 @@ def update_asset(
     if asset is None:
         raise not_found("Asset")
     data = payload.model_dump(exclude_unset=True)
-    if "identifier" in data:
-        ok, message = validate_target_info(data["identifier"], data.get("asset_type", asset.asset_type))
+    # Re-validate whenever the identifier or the type changes: switching a host
+    # asset to 'domain' must be rejected if its identifier is an IP.
+    if "identifier" in data or "asset_type" in data:
+        ok, message = validate_asset_identifier(
+            data.get("identifier", asset.identifier),
+            data.get("asset_type", asset.asset_type),
+        )
         if not ok:
             raise api_error(422, message)
     for field, value in data.items():

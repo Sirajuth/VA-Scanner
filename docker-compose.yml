@@ -123,7 +123,7 @@ services:
     container_name: va_celery_worker
     command: >
       sh -c "celery -A app.workers.celery_app.app worker --beat --loglevel=info
-      --concurrency=2 --queues=scans,intelligence,ai --hostname=worker-%h
+      --concurrency=2 --queues=scans,ai --hostname=worker-%h
       --max-tasks-per-child=100 --prefetch-multiplier=1 --time-limit=3600
       --soft-time-limit=3500 --without-gossip --without-mingle
       --schedule=/tmp/celerybeat-schedule"
@@ -207,6 +207,72 @@ services:
           memory: 256m
 
   # ---------------------------------------------------------------------------
+  # Dedicated ZAP execution worker. Consumes only `zap`, with task limits
+  # aligned to the ZAP-only Celery settings; scanner worker limits are unchanged.
+  # ---------------------------------------------------------------------------
+  zap_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: worker
+    container_name: va_zap_worker
+    command: >
+      sh -c "celery -A app.workers.celery_app.app worker --loglevel=info
+      --concurrency=${ZAP_WORKER_CONCURRENCY:-1} --queues=zap
+      --hostname=zap-%h --max-tasks-per-child=50 --prefetch-multiplier=1
+      --time-limit=${ZAP_ABSOLUTE_SAFETY_TIMEOUT_SECONDS:-7800}
+      --soft-time-limit=${ZAP_SOFT_TIME_LIMIT_SECONDS:-7500}
+      --without-gossip --without-mingle"
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg2://va_scanner:va_scanner_dev@postgres:5432/va_scanner}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-me}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - ZAP_WORKER_CONCURRENCY=${ZAP_WORKER_CONCURRENCY:-1}
+      - ZAP_EXECUTION_TIMEOUT_SECONDS=${ZAP_EXECUTION_TIMEOUT_SECONDS:-7200}
+      - ZAP_GRACEFUL_STOP_TIMEOUT_SECONDS=${ZAP_GRACEFUL_STOP_TIMEOUT_SECONDS:-60}
+      - ZAP_STOP_VERIFY_TIMEOUT_SECONDS=${ZAP_STOP_VERIFY_TIMEOUT_SECONDS:-300}
+      - ZAP_ABSOLUTE_SAFETY_TIMEOUT_SECONDS=${ZAP_ABSOLUTE_SAFETY_TIMEOUT_SECONDS:-7800}
+      - ZAP_PROGRESS_STALL_SECONDS=${ZAP_PROGRESS_STALL_SECONDS:-600}
+      - ZAP_PROGRESS_HEARTBEAT_SECONDS=${ZAP_PROGRESS_HEARTBEAT_SECONDS:-20}
+      - ZAP_ENABLED=${ZAP_ENABLED:-true}
+      - ZAP_API_URL=${ZAP_API_URL:-http://zap:8080}
+      - ZAP_API_KEY=${ZAP_API_KEY:-}
+      - ZAP_PINNED_VERSION=${ZAP_PINNED_VERSION:-2.14.0}
+      - ARTIFACT_DIR=/app/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      zap:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+      - scanner_artifacts:/app/artifacts
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app.app status --timeout=10 2>/dev/null | grep -q zap || pgrep -f 'celery.*queues=zap' >/dev/null || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+        reservations:
+          memory: 256m
+
+  # ---------------------------------------------------------------------------
   # Dedicated lightweight control worker. Serves ONLY health/status probes on
   # the `control` queue. This keeps scanner status checks responsive even while
   # long Nmap/Nuclei scans saturate the `scans` queue, so a busy scanner is
@@ -252,6 +318,55 @@ services:
         limits:
           memory: 512m
           cpus: "0.5"
+        reservations:
+          memory: 128m
+
+  # ---------------------------------------------------------------------------
+  # Dedicated intelligence worker. NVD/KEV/EPSS/CWE synchronisation can run for
+  # a long time, so it is isolated from the scanner worker: an intelligence sync
+  # can never occupy a scanner slot and starve scan jobs. It reuses the scanner
+  # image only because enrichment may touch findings; it gets a single process
+  # and a modest memory ceiling.
+  # ---------------------------------------------------------------------------
+  intelligence_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: worker
+    container_name: va_intelligence_worker
+    command: >
+      sh -c "celery -A app.workers.celery_app.app worker --loglevel=info
+      --concurrency=1 --queues=intelligence
+      --hostname=intelligence-%h --max-tasks-per-child=50 --prefetch-multiplier=1
+      --time-limit=7200 --soft-time-limit=7000
+      --without-gossip --without-mingle"
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg2://va_scanner:va_scanner_dev@postgres:5432/va_scanner}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-me}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - NVD_API_KEY=${NVD_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+      - scanner_artifacts:/app/artifacts
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.0"
         reservations:
           memory: 128m
 

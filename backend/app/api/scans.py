@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -12,23 +14,37 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import api_error, conflict, not_found
+from app.api.auth_deps import Principal, get_current_principal
 from app.config import settings
 from app.db.session import get_db
 from app.models.asset import Asset
-from app.models.campaign import AssessmentCampaign, CampaignStatus, CampaignTarget
+from app.models.campaign import (
+    AssessmentCampaign,
+    CampaignStatus,
+    CampaignTarget,
+    TargetStatus,
+)
 from app.models.finding import Finding
+from app.models.report import AuditLog
 from app.models.scan import ScanJob, ScanJobStatus
 from app.schemas.scan import (
     CampaignProgressResponse,
     CampaignScanStart,
     AssessmentStart,
     AssessmentTargetPreview,
+    IndividualAssessmentArchive,
+    IndividualAssessmentRun,
+    IndividualAssessmentUpdate,
     QueueStatsResponse,
     ScanJobCreate,
     ScanJobDetailResponse,
     ScanJobResponse,
 )
-from app.services.dispatch_service import dispatch_job, recover_pending_dispatches
+from app.services.dispatch_service import (
+    UnauthorizedDispatchError,
+    dispatch_job,
+    recover_pending_dispatches,
+)
 from app.services.nmap_service import create_nmap_job, validate_scan_request
 from app.services.queue_service import (
     add_event,
@@ -38,7 +54,13 @@ from app.services.queue_service import (
     reconcile_stale_jobs,
     request_cancellation,
 )
+from app.services import admission_service
 from app.services import scan_orchestration as orchestration
+from app.services import finding_detections
+from app.services.validators import (
+    AUTHORIZATION_REQUIRED_MESSAGE,
+    require_scan_authorization,
+)
 from app.services.scan_orchestration import (
     create_jobs_for_plan,
     describe_scan_job,
@@ -79,6 +101,7 @@ def create_scan_job(
     payload: ScanJobCreate, db: Session = Depends(get_db)
 ) -> ScanJobResponse:
     """Create a persistent scan job in PENDING state without dispatching."""
+    require_scan_authorization(payload.authorization_acknowledged)
 
     if payload.scanner_type.strip().lower() == "nmap":
         campaign_target = db.get(CampaignTarget, payload.campaign_target_id)
@@ -95,13 +118,23 @@ def create_scan_job(
         job = create_nmap_job(db, prepared, actor="api")
         return ScanJobResponse.model_validate(job, from_attributes=True)
 
-    job = create_job(
+    jobs, errors = create_jobs_for_plan(
         db,
-        campaign_target_id=payload.campaign_target_id,
-        scanner_type=payload.scanner_type,
+        campaign_target_id=str(payload.campaign_target_id),
+        scanners=[payload.scanner_type.strip().lower()],
         profile=payload.profile,
         config=payload.config,
+        authorization_acknowledged=payload.authorization_acknowledged,
+        actor="api",
+        dispatch=False,
     )
+    if not jobs:
+        db.rollback()
+        raise api_error(
+            422,
+            errors[0] if errors else "The scan job could not be created",
+        )
+    job = jobs[0]
     return ScanJobResponse.model_validate(job, from_attributes=True)
 
 
@@ -117,16 +150,30 @@ def dispatch_scan_job(
     job = db.get(ScanJob, job_id)
     if job is None:
         raise not_found("Scan job")
-    if job.status != ScanJobStatus.PENDING:
+    if job.authorization_acknowledged is not True:
+        raise api_error(422, AUTHORIZATION_REQUIRED_MESSAGE)
+    if job.status not in {ScanJobStatus.PENDING, ScanJobStatus.QUEUED}:
         raise api_error(
             409,
-            f"Job {job_id} is not pending (status={job.status}); cannot dispatch",
+            f"Job {job_id} cannot be dispatched in status={job.status}",
         )
     from app.workers.celery_app import app as celery_app
 
-    ok = dispatch_job(db, job, celery_app=celery_app)
+    try:
+        ok = dispatch_job(db, job, celery_app=celery_app)
+    except UnauthorizedDispatchError:
+        raise api_error(422, AUTHORIZATION_REQUIRED_MESSAGE)
     if not ok:
-        raise api_error(503, "Dispatch to Celery failed; job remains recoverable")
+        db.refresh(job)
+        if job.status == ScanJobStatus.QUEUED:
+            # Slot reserved but the broker send failed: it will be retried.
+            raise api_error(503, "Dispatch to Celery failed; job remains recoverable")
+        # No scanner slot: the job stays in the outbox for the dispatcher.
+        raise api_error(
+            429,
+            "Scanner capacity is full; the job stays queued in the outbox "
+            "and will be dispatched automatically",
+        )
     db.refresh(job)
     return ScanJobResponse.model_validate(job, from_attributes=True)
 
@@ -142,6 +189,7 @@ def create_and_dispatch_scan_job(
     db: Session = Depends(get_db),
 ) -> ScanJobResponse:
     """Create and immediately dispatch a scan job."""
+    require_scan_authorization(payload.authorization_acknowledged)
 
     if payload.scanner_type.strip().lower() == "nmap":
         campaign_target = db.get(CampaignTarget, payload.campaign_target_id)
@@ -158,23 +206,32 @@ def create_and_dispatch_scan_job(
         job = create_nmap_job(db, prepared, actor="api")
         from app.workers.celery_app import app as celery_app
 
-        if not dispatch_job(db, job, celery_app=celery_app):
+        try:
+            dispatched = dispatch_job(db, job, celery_app=celery_app)
+        except UnauthorizedDispatchError:
+            raise api_error(422, AUTHORIZATION_REQUIRED_MESSAGE)
+        if not dispatched:
             raise api_error(503, "Dispatch failed; the job remains recoverable")
         db.refresh(job)
         return ScanJobResponse.model_validate(job, from_attributes=True)
 
-    job = create_job(
+    jobs, errors = create_jobs_for_plan(
         db,
-        campaign_target_id=payload.campaign_target_id,
-        scanner_type=payload.scanner_type,
+        campaign_target_id=str(payload.campaign_target_id),
+        scanners=[payload.scanner_type.strip().lower()],
         profile=payload.profile,
         config=payload.config,
+        authorization_acknowledged=payload.authorization_acknowledged,
+        actor="api",
+        dispatch=True,
     )
-    from app.workers.celery_app import app as celery_app
-
-    ok = dispatch_job(db, job, celery_app=celery_app)
-    if not ok:
-        raise api_error(503, "Dispatch failed; job is recoverable")
+    if not jobs:
+        db.rollback()
+        raise api_error(
+            422,
+            errors[0] if errors else "The scan job could not be created",
+        )
+    job = jobs[0]
     db.refresh(job)
     return ScanJobResponse.model_validate(job, from_attributes=True)
 
@@ -238,6 +295,8 @@ def queue_stats(db: Session = Depends(get_db)) -> QueueStatsResponse:
         counts[s] = int(
             db.scalar(select(func.count(ScanJob.id)).where(ScanJob.status == s)) or 0
         )
+    # A slot is held from reservation (QUEUED) until the job is terminal, so
+    # the active count is exactly what admission control enforces.
     active = counts.get(ScanJobStatus.RUNNING, 0) + counts.get(ScanJobStatus.QUEUED, 0)
     return QueueStatsResponse(
         total=total,
@@ -247,7 +306,7 @@ def queue_stats(db: Session = Depends(get_db)) -> QueueStatsResponse:
         completed=counts.get(ScanJobStatus.COMPLETED, 0),
         failed=counts.get(ScanJobStatus.FAILED, 0),
         cancelled=counts.get(ScanJobStatus.CANCELLED, 0),
-        max_active=int(settings.MAX_ACTIVE_TARGETS),
+        max_active=admission_service.global_limit(),
         active_count=active,
     )
 
@@ -276,7 +335,17 @@ def scan_dashboard(db: Session = Depends(get_db)) -> Dict[str, Any]:
     total_findings = int(db.scalar(select(func.count(Finding.id))) or 0)
 
     total_assets = int(db.scalar(select(func.count(Asset.id))) or 0)
-    total_campaigns = int(db.scalar(select(func.count(AssessmentCampaign.id))) or 0)
+    # Synthetic individual-assessment containers are not user campaigns.
+    total_campaigns = int(
+        db.scalar(
+            select(func.count(AssessmentCampaign.id)).where(
+                AssessmentCampaign.name.notin_(
+                    list(orchestration.ADHOC_CAMPAIGN_NAMES)
+                )
+            )
+        )
+        or 0
+    )
 
     recent_jobs: List[Dict[str, Any]] = []
     for job in db.scalars(
@@ -299,6 +368,7 @@ def scan_dashboard(db: Session = Depends(get_db)) -> Dict[str, Any]:
     recent_campaigns: List[Dict[str, Any]] = []
     for c in db.scalars(
         select(AssessmentCampaign)
+        .where(AssessmentCampaign.name.notin_(list(orchestration.ADHOC_CAMPAIGN_NAMES)))
         .order_by(AssessmentCampaign.created_at.desc())
         .limit(5)
     ):
@@ -542,6 +612,8 @@ def start_campaign_scan(
     requested = payload.scanner_type.strip().lower()
     combined = requested in {COMBINED, "auto", "all"}
 
+    require_scan_authorization(payload.authorization_acknowledged)
+
     # Mark the campaign as queued before dispatch. On validation failure we roll
     # the whole attempt back so the campaign stays in its prior state.
     campaign.status = CampaignStatus.QUEUED
@@ -565,6 +637,7 @@ def start_campaign_scan(
                 profile=payload.profile,
                 config=payload.config,
                 authorization_acknowledged=payload.authorization_acknowledged,
+                active_scan_confirmed=payload.active_scan_confirmed,
                 actor="campaign",
                 dispatch=False,  # outbox drains respecting concurrency limits
             )
@@ -586,19 +659,20 @@ def start_campaign_scan(
                 jobs_created.append(create_nmap_job(db, prepared, actor="campaign"))
         else:
             for target in campaign.targets:
-                job = create_job(
+                jobs, errors = create_jobs_for_plan(
                     db,
-                    campaign_target_id=target.id,
-                    scanner_type=payload.scanner_type,
+                    campaign_target_id=str(target.id),
+                    scanners=[requested],
                     profile=payload.profile,
                     config=payload.config,
+                    authorization_acknowledged=payload.authorization_acknowledged,
+                    active_scan_confirmed=payload.active_scan_confirmed,
+                    actor="campaign",
+                    dispatch=False,  # outbox drains respecting concurrency limits
                 )
-                # Transactional outbox: persist jobs as pending_dispatch; the
-                # periodic dispatcher submits them to Celery only while slots
-                # have headroom.
-                job.dispatch_state = "pending_dispatch"
-                add_event(db, job.id, "dispatch_pending", "Queued in outbox for dispatch")
-                jobs_created.append(job)
+                jobs_created.extend(jobs)
+                for err in errors:
+                    validation_errors.append(f"{target.target}: {err}")
 
     if validation_errors:
         db.rollback()
@@ -681,11 +755,7 @@ def start_individual_assessment(
     controls).
     """
 
-    if not payload.authorization_acknowledged:
-        raise api_error(
-            422,
-            "Explicit authorization acknowledgement is required before scanning.",
-        )
+    require_scan_authorization(payload.authorization_acknowledged)
 
     if (
         payload.campaign_target_id is None
@@ -704,6 +774,13 @@ def start_individual_assessment(
         )
     if campaign_target is None:
         raise api_error(422, error or "Target not found")
+    if (
+        campaign_target.archived_at is not None
+        and _is_individual_container(campaign_target.campaign)
+    ):
+        raise conflict(
+            "This individual assessment is archived. Restore it before starting a new scan."
+        )
 
     plan = orchestration.build_target_plan(campaign_target)
     if not plan.scanners:
@@ -725,7 +802,25 @@ def start_individual_assessment(
         dispatch=True,  # immediate single assessment
     )
 
+    if not jobs:
+        # No job means there is no assessment to retrieve: the detail endpoint
+        # is keyed on the campaign target and would answer 404 for the id this
+        # response would have returned. Report the per-scanner reasons instead
+        # of a 201 that leads to a dead assessment page.
+        db.rollback()
+        raise api_error(
+            422,
+            "Assessment could not start: "
+            + ("; ".join(errors) if errors else "no scanner job was created"),
+        )
+
     assessment_name = describe_scan_job(db, jobs[0])["assessment_name"] if jobs else ""
+    # Remember the run configuration so the assessment can be edited and re-run
+    # later without guessing it from the last job.
+    if _is_individual_container(campaign_target.campaign):
+        campaign_target.saved_profile = payload.profile
+        campaign_target.saved_config_json = json.dumps(payload.config)
+        db.commit()
     return {
         "assessment_name": assessment_name,
         "assessment_id": str(campaign_target.id),
@@ -790,6 +885,89 @@ def preview_assessment_target(payload: AssessmentTargetPreview) -> Dict[str, Any
 _INDIVIDUAL_ACTIVE = {ScanJobStatus.PENDING, ScanJobStatus.QUEUED, ScanJobStatus.RUNNING}
 
 
+def _is_individual_container(campaign: Optional[AssessmentCampaign]) -> bool:
+    """True for the synthetic campaign that holds individual assessments.
+
+    The container is an implementation detail: it is never a user-facing
+    campaign and is never shown in the campaign listing or dashboard.
+    """
+
+    return campaign is not None and campaign.name in orchestration.ADHOC_CAMPAIGN_NAMES
+
+
+def _load_individual_target(
+    db: Session, target_id: UUID, *, include_archived: bool = False
+) -> CampaignTarget:
+    """Return an individual-assessment target or raise 404.
+
+    Only targets that belong to a synthetic container campaign qualify: a
+    genuine campaign target must never be manageable through the individual
+    endpoints (cross-campaign access prevention).
+    """
+
+    target = db.get(CampaignTarget, target_id)
+    if target is None or not _is_individual_container(target.campaign):
+        raise not_found("Individual assessment")
+    if target.archived_at is not None and not include_archived:
+        raise not_found("Individual assessment")
+    return target
+
+
+def _target_has_active_scan(db: Session, target_id: UUID, *, exclude: set | None = None) -> bool:
+    """True when any non-terminal scan job exists for the target."""
+
+    statement = select(func.count(ScanJob.id)).where(
+        ScanJob.campaign_target_id == target_id,
+        ScanJob.status.in_(list(_INDIVIDUAL_ACTIVE)),
+    )
+    if exclude:
+        statement = statement.where(ScanJob.id.notin_(list(exclude)))
+    return bool(db.scalar(statement) or 0)
+
+
+def _audit(
+    db: Session,
+    *,
+    principal: Optional[Principal],
+    action: str,
+    target: CampaignTarget,
+    detail: Dict[str, Any],
+) -> None:
+    """Record an audit-log entry for an individual-assessment operation."""
+
+    db.add(
+        AuditLog(
+            actor_id=principal.user_id if principal else None,
+            action=action,
+            resource_type="individual_assessment",
+            resource_id=str(target.id),
+            detail=json.dumps(detail, default=str),
+        )
+    )
+
+
+def _config_fingerprint(profile: str, config: Optional[Dict[str, Any]]) -> str:
+    """Stable identity of a run configuration (order-independent)."""
+
+    payload = json.dumps(
+        {"profile": profile, "config": config or {}}, sort_keys=True, default=str
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _individual_saved_config(target: CampaignTarget) -> Dict[str, Any]:
+    """The saved run configuration of an assessment (never guessed)."""
+
+    try:
+        config = json.loads(target.saved_config_json) if target.saved_config_json else {}
+    except (TypeError, ValueError):
+        config = {}
+    return {
+        "profile": target.saved_profile or "quick",
+        "config": config if isinstance(config, dict) else {},
+    }
+
+
 def _latest_jobs_per_scanner(jobs: List[ScanJob]) -> List[ScanJob]:
     """Return the most recent job per scanner_type (re-runs replace older rows)."""
 
@@ -848,13 +1026,13 @@ def _individual_summary(db: Session, target: CampaignTarget) -> Optional[Dict[st
         if started_at else None
     )
     latest_job_ids = [j.id for j in latest]
-    findings_count = int(
-        db.scalar(
-            select(func.count(Finding.id)).where(Finding.scan_job_id.in_(latest_job_ids))
-        )
-        or 0
-    )
+    # Count findings *detected by* these jobs, including findings that were
+    # deduplicated against an older scan (their scan_job_id points at the first
+    # detection, but this assessment detected them again).
+    findings_count = len(finding_detections.finding_ids_for_jobs(db, latest_job_ids))
     overall = _aggregate_status(statuses)
+    saved = _individual_saved_config(target)
+    has_active_scan = any(j.status in _INDIVIDUAL_ACTIVE for j in jobs)
 
     return {
         "assessment_id": str(target.id),
@@ -863,6 +1041,8 @@ def _individual_summary(db: Session, target: CampaignTarget) -> Optional[Dict[st
         "target_name": target.title,
         "target": target.target,
         "target_type": ttype,
+        "campaign_id": str(target.campaign_id),
+        "asset_id": str(target.asset_id) if target.asset_id else None,
         "status": overall,
         "started_at": started_at.isoformat() if started_at else None,
         "completed_at": finished_at.isoformat() if finished_at else None,
@@ -882,17 +1062,35 @@ def _individual_summary(db: Session, target: CampaignTarget) -> Optional[Dict[st
                 "progress_state": j.progress_state,
                 "started_at": j.started_at.isoformat() if j.started_at else None,
                 "completed_at": j.completed_at.isoformat() if j.completed_at else None,
-                "error_message": None,
+                # Real failure reason from the job, so a failed scanner is not
+                # shown as a bare red badge with no explanation.
+                "error_message": j.error_message,
             }
             for j in latest
         ],
         "can_cancel": overall in _INDIVIDUAL_ACTIVE,
+        # --- management metadata (edit / archive / run-again) ---
+        "archived_at": target.archived_at.isoformat() if target.archived_at else None,
+        "archive_reason": target.archive_reason,
+        "has_active_scan": has_active_scan,
+        "can_edit": not has_active_scan and target.archived_at is None,
+        "can_rerun": not has_active_scan and target.archived_at is None,
+        "can_archive": not has_active_scan and target.archived_at is None,
+        "saved_profile": saved["profile"],
+        "saved_config": saved["config"],
     }
 
 
 @router.get("/individual")
-def list_individual_assessments(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
-    """List individual assessments with per-scanner progress derived from real jobs."""
+def list_individual_assessments(
+    db: Session = Depends(get_db),
+    include_archived: bool = Query(False),
+) -> List[Dict[str, Any]]:
+    """List individual assessments with per-scanner progress derived from real jobs.
+
+    Archived assessments are hidden from the active listing (they remain
+    retrievable by id and with ``include_archived=true``).
+    """
 
     adhoc = list(
         db.scalars(
@@ -904,11 +1102,14 @@ def list_individual_assessments(db: Session = Depends(get_db)) -> List[Dict[str,
     if not adhoc:
         return []
     campaign_ids = [c.id for c in adhoc]
+    statement = select(CampaignTarget).where(
+        CampaignTarget.campaign_id.in_(campaign_ids)
+    )
+    if not include_archived:
+        statement = statement.where(CampaignTarget.archived_at.is_(None))
     targets = list(
         db.scalars(
-            select(CampaignTarget)
-            .where(CampaignTarget.campaign_id.in_(campaign_ids))
-            .order_by(CampaignTarget.created_at.desc())
+            statement.order_by(CampaignTarget.created_at.desc())
         )
     )
     summaries = [s for t in targets if (s := _individual_summary(db, t)) is not None]
@@ -921,21 +1122,27 @@ def list_individual_assessments(db: Session = Depends(get_db)) -> List[Dict[str,
 def get_individual_assessment(
     target_id: UUID, db: Session = Depends(get_db)
 ) -> Dict[str, Any]:
-    """Return one individual assessment with per-scanner detail and findings."""
+    """Return one individual assessment with per-scanner detail and findings.
 
-    target = db.get(CampaignTarget, target_id)
-    if target is None:
-        raise not_found("Individual assessment")
+    Archived assessments stay retrievable: their findings, scan history and
+    reports must remain accessible after archiving.
+    """
+
+    target = _load_individual_target(db, target_id, include_archived=True)
     summary = _individual_summary(db, target)
     if summary is None:
         raise not_found("Individual assessment")
+    job_ids = [j["job_id"] for j in summary["scanners"]]
+    detected_ids = finding_detections.finding_ids_for_jobs(
+        db, [UUID(jid) for jid in job_ids]
+    )
     findings = list(
         db.scalars(
             select(Finding)
-            .where(Finding.scan_job_id.in_([j["job_id"] for j in summary["scanners"]]))
+            .where(Finding.id.in_(detected_ids))
             .order_by(Finding.severity, Finding.title)
         )
-    )
+    ) if detected_ids else []
     summary["findings"] = [
         {
             "id": str(f.id),
@@ -965,9 +1172,7 @@ def cancel_individual_assessment(
 ) -> Dict[str, Any]:
     """Cancel all active jobs of one individual assessment (safe, per job)."""
 
-    target = db.get(CampaignTarget, target_id)
-    if target is None:
-        raise not_found("Individual assessment")
+    target = _load_individual_target(db, target_id)
     jobs = list(
         db.scalars(
             select(ScanJob).where(
@@ -981,6 +1186,260 @@ def cancel_individual_assessment(
     for job in jobs:
         request_cancellation(db, job.id)
     return {"assessment_id": str(target.id), "cancelled": len(jobs)}
+
+
+@router.put("/individual/{target_id}")
+def update_individual_assessment(
+    target_id: UUID,
+    payload: IndividualAssessmentUpdate,
+    db: Session = Depends(get_db),
+    principal: Optional[Principal] = Depends(get_current_principal),
+) -> Dict[str, Any]:
+    """Edit the metadata/configuration of an individual assessment.
+
+    Rejected while a scan is active. Historical scan jobs are never rewritten:
+    each job keeps the target/profile/config it was created with. Changing the
+    target value is validated with the same scope/SSRF rules as a new scan and
+    requires an explicit authorization acknowledgement.
+    """
+
+    target = _load_individual_target(db, target_id)
+    if _target_has_active_scan(db, target.id):
+        raise conflict(
+            "This assessment has an active scan. Cancel or wait for it to finish before editing."
+        )
+
+    data = payload.model_dump(exclude_unset=True)
+    changes: Dict[str, Any] = {}
+
+    if payload.name is not None:
+        name = payload.name.strip()
+        if not name:
+            raise api_error(422, "Assessment name must not be blank")
+        if name != target.title:
+            changes["name"] = {"from": target.title, "to": name}
+            target.title = name
+
+    if payload.target is not None:
+        new_target = payload.target.strip()
+        if new_target.lower() != target.target.strip().lower():
+            require_scan_authorization(payload.authorization_acknowledged)
+            _ttype, _normalized, ok, error = orchestration.classify_assessment_target(
+                new_target
+            )
+            if not ok:
+                raise api_error(422, error or "Invalid target")
+            duplicate = db.scalar(
+                select(CampaignTarget).where(
+                    CampaignTarget.campaign_id == target.campaign_id,
+                    CampaignTarget.id != target.id,
+                    func.lower(func.trim(CampaignTarget.target))
+                    == new_target.lower(),
+                )
+            )
+            if duplicate is not None:
+                raise conflict("Another individual assessment already uses this target")
+            changes["target"] = {"from": target.target, "to": new_target}
+            target.target = new_target
+
+    if payload.profile is not None:
+        if payload.profile != (target.saved_profile or "quick"):
+            changes["profile"] = {
+                "from": target.saved_profile or "quick",
+                "to": payload.profile,
+            }
+            target.saved_profile = payload.profile
+
+    if payload.config is not None:
+        before = _individual_saved_config(target)["config"]
+        if payload.config != before:
+            changes["config"] = {"from": before, "to": payload.config}
+            target.saved_config_json = json.dumps(payload.config)
+
+    if changes:
+        _audit(
+            db,
+            principal=principal,
+            action="individual_assessment.edit",
+            target=target,
+            detail={"changes": changes},
+        )
+        db.commit()
+        db.refresh(target)
+    return _individual_summary(db, target) or {}
+
+
+@router.post("/individual/{target_id}/archive")
+def archive_individual_assessment(
+    target_id: UUID,
+    payload: Optional[IndividualAssessmentArchive] = None,
+    db: Session = Depends(get_db),
+    principal: Optional[Principal] = Depends(get_current_principal),
+) -> Dict[str, Any]:
+    """Archive (soft-delete) an individual assessment.
+
+    Nothing is deleted: the target row, scan jobs, findings, detections and
+    reports are preserved. The assessment is removed from the active listing.
+    The shared synthetic container campaign is never deleted or modified.
+    """
+
+    target = _load_individual_target(db, target_id)
+    if target.archived_at is not None:
+        return {
+            "assessment_id": str(target.id),
+            "archived_at": target.archived_at.isoformat(),
+            "already_archived": True,
+        }
+    if _target_has_active_scan(db, target.id):
+        raise conflict(
+            "This assessment has an active scan. Cancel or wait for it to finish before archiving."
+        )
+    reason = (payload.reason if payload else None) or None
+    target.archived_at = datetime.now(timezone.utc)
+    target.archive_reason = reason
+    _audit(
+        db,
+        principal=principal,
+        action="individual_assessment.archive",
+        target=target,
+        detail={"reason": reason},
+    )
+    db.commit()
+    db.refresh(target)
+    return {
+        "assessment_id": str(target.id),
+        "archived_at": target.archived_at.isoformat(),
+        "archive_reason": target.archive_reason,
+        "already_archived": False,
+    }
+
+
+@router.post("/individual/{target_id}/restore")
+def restore_individual_assessment(
+    target_id: UUID,
+    db: Session = Depends(get_db),
+    principal: Optional[Principal] = Depends(get_current_principal),
+) -> Dict[str, Any]:
+    """Restore an archived individual assessment to the active listing."""
+
+    target = _load_individual_target(db, target_id, include_archived=True)
+    if target.archived_at is None:
+        return {"assessment_id": str(target.id), "restored": False}
+    previous = target.archived_at.isoformat()
+    target.archived_at = None
+    target.archive_reason = None
+    _audit(
+        db,
+        principal=principal,
+        action="individual_assessment.restore",
+        target=target,
+        detail={"previous_archived_at": previous},
+    )
+    db.commit()
+    return {"assessment_id": str(target.id), "restored": True}
+
+
+@router.post("/individual/{target_id}/run")
+def run_individual_assessment(
+    target_id: UUID,
+    payload: IndividualAssessmentRun,
+    db: Session = Depends(get_db),
+    principal: Optional[Principal] = Depends(get_current_principal),
+) -> Dict[str, Any]:
+    """Run a saved individual assessment again with its saved configuration.
+
+    Creates *new* scan jobs; previous jobs and their evidence are untouched.
+    Requires a renewed authorization acknowledgement and refuses to start while
+    an equivalent run is already active (duplicate-execution prevention).
+    """
+
+    target = _load_individual_target(db, target_id)
+    require_scan_authorization(payload.authorization_acknowledged)
+
+    saved = _individual_saved_config(target)
+    profile = payload.profile or saved["profile"]
+    config = payload.config if payload.config is not None else saved["config"]
+
+    # Duplicate execution: an active job with the same scanner set and the same
+    # run configuration means this assessment is already running.
+    active_jobs = list(
+        db.scalars(
+            select(ScanJob).where(
+                ScanJob.campaign_target_id == target.id,
+                ScanJob.status.in_(list(_INDIVIDUAL_ACTIVE)),
+            )
+        )
+    )
+    if active_jobs:
+        fingerprint = _config_fingerprint(profile, config)
+        for job in active_jobs:
+            try:
+                job_config = json.loads(job.config_json) if job.config_json else {}
+            except (TypeError, ValueError):
+                job_config = {}
+            if _config_fingerprint(job.profile, job_config) == fingerprint:
+                raise conflict(
+                    "An equivalent run of this assessment is already active. "
+                    "Wait for it to finish or cancel it first."
+                )
+        raise conflict(
+            "This assessment already has an active scan. Wait for it to finish or cancel it first."
+        )
+
+    plan = orchestration.build_target_plan(target)
+    if not plan.scanners:
+        raise api_error(
+            422,
+            "No scanner is applicable to this target: "
+            + "; ".join(s.reason for s in plan.skipped),
+        )
+
+    jobs, errors = create_jobs_for_plan(
+        db,
+        campaign_target_id=str(target.id),
+        scanners=plan.scanners,
+        profile=profile,
+        config=config,
+        authorization_acknowledged=payload.authorization_acknowledged,
+        active_scan_confirmed=payload.active_scan_confirmed,
+        actor="api",
+        dispatch=True,
+    )
+    if not jobs:
+        db.rollback()
+        raise api_error(
+            422,
+            "Assessment could not start: "
+            + ("; ".join(errors) if errors else "no scanner job was created"),
+        )
+
+    # Persist the configuration actually used, so the next re-run reuses it.
+    target.saved_profile = profile
+    target.saved_config_json = json.dumps(config)
+    _audit(
+        db,
+        principal=principal,
+        action="individual_assessment.rerun",
+        target=target,
+        detail={
+            "profile": profile,
+            "scanners": plan.scanners,
+            "job_ids": [str(j.id) for j in jobs],
+        },
+    )
+    db.commit()
+    return {
+        "assessment_id": str(target.id),
+        "target": target.target,
+        "target_type": plan.target_type,
+        "profile": profile,
+        "scanners_selected": plan.scanners,
+        "scanners_skipped": [
+            {"scanner_type": s.scanner_type, "reason": s.reason} for s in plan.skipped
+        ],
+        "job_ids": [str(j.id) for j in jobs],
+        "errors": errors,
+    }
 
 
 

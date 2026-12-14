@@ -63,6 +63,26 @@ def upgrade() -> None:
     op.create_index("ix_reports_status", "reports", ["status"])
     op.create_index("ix_reports_created_at", "reports", ["created_at"])
     op.create_index("ix_reports_celery_task_id", "reports", ["celery_task_id"])
+    # Pre-existing reports all default to version 1. Give duplicates of the
+    # same (campaign_id, report_type) distinct versions (oldest keeps 1) so the
+    # unique index below can be created without deleting any report.
+    op.execute(
+        """
+        WITH ranked AS (
+            SELECT id,
+                   row_number() OVER (
+                       PARTITION BY campaign_id, report_type
+                       ORDER BY created_at, id
+                   ) AS rn
+            FROM reports
+            WHERE campaign_id IS NOT NULL
+        )
+        UPDATE reports r
+        SET version = ranked.rn
+        FROM ranked
+        WHERE r.id = ranked.id AND ranked.rn > 1
+        """
+    )
     # Version uniqueness per campaign + report_type, only for campaign-scoped
     # reports. The partial index accommodates the nullable campaign_id.
     op.create_index(

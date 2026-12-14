@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     NUCLEI_DEFAULT_TIMEOUT_SECONDS: int = 900
     NUCLEI_MAX_TIMEOUT_SECONDS: int = 3600
     NUCLEI_QUICK_MAX_TIMEOUT_SECONDS: int = 600
+    # Per-request timeout: how long Nuclei waits for ONE individual HTTP
+    # request. This is deliberately separate from the job wall-clock timeout
+    # above. A single request must complete in seconds; the overall scan may
+    # legitimately run for many minutes when the full template set is used.
+    NUCLEI_PER_REQUEST_TIMEOUT_SECONDS: int = 30
+    NUCLEI_PER_REQUEST_MAX_TIMEOUT_SECONDS: int = 120
     # Per-scan hard ceilings.
     NUCLEI_MAX_OUTPUT_BYTES: int = 20 * 1024 * 1024  # 20 MB
     # Rate limiting and concurrency (bounded server-side regardless of input).
@@ -96,6 +102,12 @@ class Settings(BaseSettings):
     ZAP_DEFAULT_TIMEOUT_SECONDS: int = 900
     ZAP_MAX_TIMEOUT_SECONDS: int = 3600
     ZAP_QUICK_MAX_TIMEOUT_SECONDS: int = 600
+    # ZAP-only task limits. These never change the shared Nmap/Nuclei limits.
+    ZAP_EXECUTION_TIMEOUT_SECONDS: int = 7200
+    ZAP_GRACEFUL_STOP_TIMEOUT_SECONDS: int = 60
+    ZAP_STOP_VERIFY_TIMEOUT_SECONDS: int = 300
+    ZAP_ABSOLUTE_SAFETY_TIMEOUT_SECONDS: int = 7800
+    ZAP_PROGRESS_STALL_SECONDS: int = 600
     # Spider / crawl bounds (resource-conscious defaults for 8 GB single node).
     ZAP_MAX_CRAWL_DURATION_SECONDS: int = 600
     ZAP_MAX_ACTIVE_SCAN_DURATION_SECONDS: int = 1200

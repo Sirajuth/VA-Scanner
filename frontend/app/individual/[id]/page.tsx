@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react"
 import { api, getErrorMessage } from "@/app/api"
 import DashboardShell from "@/components/DashboardShell"
 import BackButton from "@/components/BackButton"
+import IndividualAssessmentDialogs from "@/components/IndividualAssessmentDialogs"
 import Modal from "@/components/Modal"
 import { useToast } from "@/components/Toast"
 
@@ -16,6 +17,7 @@ type ScannerProgress = {
   progress_state: string
   started_at: string | null
   completed_at: string | null
+  error_message: string | null
 }
 
 type Finding = {
@@ -48,6 +50,13 @@ type Assessment = {
   findings_count: number
   scanners: ScannerProgress[]
   can_cancel: boolean
+  archived_at: string | null
+  archive_reason: string | null
+  has_active_scan: boolean
+  can_edit: boolean
+  can_rerun: boolean
+  can_archive: boolean
+  saved_profile: string
   findings: Finding[]
 }
 
@@ -84,6 +93,8 @@ export default function IndividualAssessmentDetailPage({ params }: { params: { i
   const [cancelOpen, setCancelOpen] = useState(false)
   const [cancelBusy, setCancelBusy] = useState(false)
   const [cancelError, setCancelError] = useState<string | null>(null)
+  const [reportBusy, setReportBusy] = useState(false)
+  const [actionMode, setActionMode] = useState<"edit" | "run" | "archive" | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -117,6 +128,30 @@ export default function IndividualAssessmentDetailPage({ params }: { params: { i
     }
   }
 
+  /**
+   * Generate a report scoped to THIS assessment only, using the same explicit
+   * scope contract as the Reports page: the backend validates the assessment
+   * target id and isolates findings to it server-side.
+   */
+  const generateReport = async () => {
+    setReportBusy(true)
+    try {
+      const report = await api.reports.create({
+        report_type: "findings_export",
+        formats: ["pdf"],
+        report_scope: "individual_assessment",
+        assessment_target_id: params.id,
+        title: `${assessment?.assessment_name ?? "Individual Assessment"} — Report`,
+      })
+      toast.success("Report generation queued. Open Reports to download it.")
+      return report
+    } catch (e) {
+      toast.error(getErrorMessage(e, "Could not queue the report."))
+    } finally {
+      setReportBusy(false)
+    }
+  }
+
   if (loading) {
     return <DashboardShell title="Individual Assessment" description="Loading assessment progress…" />
   }
@@ -143,10 +178,53 @@ export default function IndividualAssessmentDetailPage({ params }: { params: { i
               <span className={`rounded px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[assessment.status] || "bg-gray-100 text-gray-700"}`}>{assessment.status}</span>
               <span className="text-sm text-gray-600">{assessment.target_type === "host_network" ? "Host / Network" : "Web Application"}</span>
             </div>
-            {assessment.can_cancel && (
-              <button onClick={() => { setCancelOpen(true); setCancelError(null) }} className="rounded bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700">Cancel assessment</button>
-            )}
+            <div className="flex items-center gap-2">
+              {assessment.archived_at ? (
+                <button
+                  onClick={async () => {
+                    try {
+                      await api.scans.individualRestore(assessment.assessment_id)
+                      toast.success("Assessment restored.")
+                      await load()
+                    } catch (e) {
+                      toast.error(getErrorMessage(e, "Could not restore the assessment."))
+                    }
+                  }}
+                  className="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  Restore
+                </button>
+              ) : (
+                <>
+                  {assessment.can_edit && (
+                    <button onClick={() => setActionMode("edit")} className="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-blue-600 hover:bg-blue-50">Edit</button>
+                  )}
+                  {assessment.can_rerun && (
+                    <button onClick={() => setActionMode("run")} className="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-green-700 hover:bg-green-50">Run again</button>
+                  )}
+                  {assessment.can_archive && (
+                    <button onClick={() => setActionMode("archive")} className="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-red-600 hover:bg-red-50">Archive</button>
+                  )}
+                </>
+              )}
+              <button
+                onClick={generateReport}
+                disabled={reportBusy || assessment.findings.length === 0}
+                className="rounded bg-gray-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {reportBusy ? "Queuing…" : "Generate report"}
+              </button>
+              {assessment.can_cancel && (
+                <button onClick={() => { setCancelOpen(true); setCancelError(null) }} className="rounded bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700">Cancel assessment</button>
+              )}
+            </div>
           </div>
+
+          {assessment.archived_at && (
+            <div role="status" className="mt-3 rounded border border-gray-200 bg-gray-50 p-3 text-xs text-gray-600">
+              This assessment is archived {assessment.archive_reason ? `(${assessment.archive_reason})` : ""}. Its findings, scans and reports remain available.
+            </div>
+          )}
 
           <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
             <div><dt className="text-xs text-gray-500">Target name</dt><dd className="break-words font-medium text-gray-900">{assessment.target_name}</dd></div>
@@ -175,6 +253,9 @@ export default function IndividualAssessmentDetailPage({ params }: { params: { i
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-gray-900">{scanner.scanner_label}</div>
                   <div className="text-xs text-gray-500">{scanner.progress_state}</div>
+                  {scanner.error_message && (
+                    <div className="mt-1 break-words text-xs text-red-700">{scanner.error_message}</div>
+                  )}
                 </div>
                 <div className="flex items-center gap-3">
                   <span className={`rounded px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[scanner.status] || "bg-gray-100 text-gray-700"}`}>{scanner.status}</span>
@@ -216,6 +297,24 @@ export default function IndividualAssessmentDetailPage({ params }: { params: { i
           )}
         </section>
       </div>
+
+      <IndividualAssessmentDialogs
+        assessment={{
+          assessment_id: assessment.assessment_id,
+          assessment_name: assessment.assessment_name,
+          target_name: assessment.target_name,
+          target: assessment.target,
+          saved_profile: assessment.saved_profile,
+          has_active_scan: assessment.has_active_scan,
+          can_edit: assessment.can_edit,
+          can_rerun: assessment.can_rerun,
+          can_archive: assessment.can_archive,
+          archived_at: assessment.archived_at,
+        }}
+        mode={actionMode}
+        onClose={() => setActionMode(null)}
+        onDone={load}
+      />
 
       <Modal
         open={cancelOpen}

@@ -10,6 +10,8 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
+from fastapi import HTTPException
+
 MAX_TARGET_LENGTH = 1024
 
 
@@ -20,6 +22,68 @@ def canonical_target_key(value: str) -> str:
     ``(campaign_id, lower(trim(target)))``; all duplicate detection must use
     exactly that canonicalization.
     """
+
+    return (value or "").strip().lower()
+
+
+def canonical_identity(value: str) -> str:
+    """Return a normalised identity for cross-record duplicate matching.
+
+    Used to decide whether a campaign target and an existing Asset refer to the
+    same host / domain / URL, regardless of cosmetic differences. Trimming and
+    hostname / domain / IP / URL case are normalised, but the *kind* of target is
+    preserved: two different IPs never collapse together, and unrelated URLs on
+    the same domain do not become duplicates.
+
+    * IP address  -> normalised via ``ipaddress`` (e.g. leading zeros handled).
+    * CIDR        -> normalised network address + prefix length.
+    * URL         -> scheme + host + path, lower-cased, no default port, and a
+                     trailing slash on an empty path is dropped so
+                     ``https://x.com`` == ``https://x.com/``.
+    * hostname    -> lower-cased; a single-label name is kept as-is, while a
+                     multi-label domain drops a single trailing dot.
+    """
+
+    text = (value or "").strip()
+    if not text:
+        return ""
+
+    kind, _ok, _msg = classify_target(text)
+    try:
+        if kind == "ip":
+            return "ip:" + str(ipaddress.ip_address(text))
+        if kind == "cidr":
+            return "cidr:" + str(ipaddress.ip_network(text, strict=False))
+    except (ipaddress.AddressValueError, ValueError):
+        pass
+
+    if kind == "url":
+        try:
+            parsed = urlsplit(text if _SCHEME.match(text) else "https://" + text)
+        except ValueError:
+            return "text:" + text.lower()
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return "text:" + text.lower()
+        path = parsed.path or ""
+        # Collapse a trailing slash that does not change target identity.
+        if len(path) > 1 and path.endswith("/"):
+            path = path.rstrip("/")
+        if path in ("", "/"):
+            # A bare domain and a scheme+host URL with no path are the same
+            # web-application identity (task Example C).
+            return f"web:{host}"
+        return f"web:{host}{path}"
+
+    # hostname / domain
+    lowered = text.lower()
+    if lowered.count(".") > 0 and lowered.endswith("."):
+        lowered = lowered[:-1]
+    return f"web:{lowered}"
+
+
+def canonical_name_key(value: str) -> str:
+    """Return the normalised form of a human-supplied asset / target name."""
 
     return (value or "").strip().lower()
 
@@ -156,3 +220,26 @@ def validate_target_info(value: str, asset_type: str) -> tuple[bool, str]:
     if kind not in allowed:
         return False, f"Target is not valid for asset type '{asset_type}'"
     return True, ""
+
+
+# ---------------------------------------------------------------------------
+# Scan authorization acknowledgement
+# ---------------------------------------------------------------------------
+
+# One consistent rejection message for every scan launch path.
+AUTHORIZATION_REQUIRED_MESSAGE = (
+    "Explicit authorization acknowledgement is required before scanning. "
+    "Only scan systems you own or are authorized to test."
+)
+
+
+def require_scan_authorization(authorization_acknowledged: object) -> None:
+    """Reject a scan launch unless the user explicitly acknowledged authorization.
+
+    Only the literal ``True`` passes. A missing value (``None``), an explicit
+    ``False`` or any non-boolean truthy value is rejected, so consent is never
+    inferred from omission or a stray string.
+    """
+
+    if authorization_acknowledged is not True:
+        raise HTTPException(status_code=422, detail=AUTHORIZATION_REQUIRED_MESSAGE)

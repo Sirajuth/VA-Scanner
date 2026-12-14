@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai",
+  "model": "gpt-6-luna",
+  "provider": {
+    "apimurah": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Apimurah",
+      "options": {
+        "baseURL": "https://api.bozrouter.com",
+        "apiKey": "sk-boz-5f1753448c914d91413501fb6a474794"
+      },
+      "models": {
+        "gpt-6-luna": {
+          "name": "GPT-6 Luna"
+        },
+        "deepseek-v4.1-flash-1017": {
+          "name": "DeepSeek V4.1 Flash"
+        }
+      }
+    }
+  }
+}

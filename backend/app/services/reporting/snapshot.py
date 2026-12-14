@@ -158,6 +158,8 @@ def build_snapshot(
     report_type: str,
     campaign_id: Optional[UUID],
     filters: Dict[str, Any],
+    report_scope: Optional[str] = None,
+    assessment_target_id: Optional[UUID] = None,
 ) -> ReportSnapshot:
     """Collect a bounded, consistent snapshot of campaign + finding state.
 
@@ -169,13 +171,37 @@ def build_snapshot(
     max_findings = settings.REPORT_MAX_FINDINGS
     text_limit = settings.REPORT_MAX_FINDING_TEXT_CHARS
 
+    # Scope resolution. ``individual_assessment`` is keyed by the assessment
+    # target (``campaign_targets`` row) — the same row the individual-assessment
+    # detail endpoint uses. The lookup is independent of any synthetic container
+    # campaign name so assessments remain isolated even when several live under
+    # the same ad-hoc container.
+    scope = report_scope or ("campaign" if campaign_id is not None else "findings_export")
+    assessment_target: Optional[CampaignTarget] = None
+    if scope == "individual_assessment":
+        if assessment_target_id is None:
+            raise ValueError("individual assessment scope requires assessment_target_id")
+        assessment_target = db.get(CampaignTarget, assessment_target_id)
+        if assessment_target is None:
+            raise ValueError("Individual assessment not found")
+        if campaign_id is not None and campaign_id != assessment_target.campaign_id:
+            raise ValueError("Individual assessment does not belong to the specified campaign")
+    elif assessment_target_id is not None:
+        raise ValueError("assessment_target_id requires individual_assessment scope")
+
     campaign: Optional[AssessmentCampaign] = None
     if campaign_id is not None:
         campaign = db.get(AssessmentCampaign, campaign_id)
+    elif assessment_target is not None:
+        # Display-only context: the container campaign the assessment lives in.
+        # It is never used to select findings for an individual assessment.
+        campaign = db.get(AssessmentCampaign, assessment_target.campaign_id)
 
     # --- Targets + scan statuses (bounded by campaign membership) -----------
     target_rows: List[CampaignTarget] = []
-    if campaign is not None:
+    if assessment_target is not None:
+        target_rows = [assessment_target]
+    elif campaign is not None:
         target_rows = list(
             db.scalars(
                 select(CampaignTarget)
@@ -199,15 +225,28 @@ def build_snapshot(
 
     # --- Findings (filtered, bounded) --------------------------------------
     stmt = select(Finding).order_by(Finding.created_at.desc())
-    if campaign_id is not None:
+    if assessment_target is not None:
+        # Authoritative isolation: the validated assessment target id alone
+        # decides which findings belong to this report. A client-supplied
+        # campaign_target_id filter or the synthetic container campaign can
+        # never widen it.
+        stmt = stmt.where(Finding.campaign_target_id == assessment_target.id)
+    elif campaign_id is not None:
         stmt = stmt.where(Finding.campaign_id == campaign_id)
-    if filters.get("severity"):
-        stmt = stmt.where(Finding.severity == filters["severity"])
+    severity_filter = filters.get("severity")
+    if severity_filter:
+        # Both a single legacy string and a list of selected severities are
+        # valid; an empty or invalid selection is rejected earlier by the API
+        # layer so it can never silently widen the report.
+        severities = [severity_filter] if isinstance(severity_filter, str) else list(severity_filter or [])
+        severities = [s for s in severities if s in SEVERITY_ORDER]
+        if severities:
+            stmt = stmt.where(Finding.severity.in_(severities))
     if filters.get("detection_source"):
         stmt = stmt.where(Finding.detection_source == filters["detection_source"])
     if filters.get("verification_status"):
         stmt = stmt.where(Finding.verification_status == filters["verification_status"])
-    if filters.get("campaign_target_id"):
+    if filters.get("campaign_target_id") and assessment_target is None:
         stmt = stmt.where(Finding.campaign_target_id == filters["campaign_target_id"])
     if filters.get("asset_id"):
         stmt = stmt.where(Finding.asset_id == filters["asset_id"])

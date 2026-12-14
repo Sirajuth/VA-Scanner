@@ -189,8 +189,11 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
                   ? "bg-red-100 text-red-700"
                   : "bg-green-100 text-green-700"
               }`}
+              title={execution?.scan_mode_description || undefined}
             >
-              {execution.scan_mode}
+              {execution.scan_mode === "active"
+                ? "active (attack)"
+                : "passive (crawl + analysis)"}
             </span>
           )}
           {canCancel && (
@@ -223,7 +226,38 @@ export default function ZapScanDetailPage({ params }: { params: { id: string } }
             label="Findings"
             value={`${summary.findings_created ?? 0} created · ${summary.findings_deduplicated ?? 0} dedup`}
           />
+          {(summary.self_warnings ?? 0) > 0 && (
+            <StatCard
+              label="Scanner warnings"
+              value={`${summary.self_warnings} (ZAP itself, not the target)`}
+            />
+          )}
         </div>
+
+        {(summary.crawl || summary.passive || summary.active) && (
+          <div className="grid gap-4 sm:grid-cols-3">
+            {summary.crawl && (
+              <StatCard
+                label="Crawl"
+                value={`${summary.crawl.urls_discovered ?? 0} URLs · spider ${
+                  summary.crawl.spider_completed ? "done" : summary.crawl.spider_started ? "partial" : "n/a"
+                }${summary.crawl.ajax_requested ? ` · AJAX ${summary.crawl.ajax_urls ?? 0}` : ""}`}
+              />
+            )}
+            {summary.passive && (
+              <StatCard
+                label="Passive analysis"
+                value={summary.passive.completed ? "completed" : "incomplete"}
+              />
+            )}
+            {summary.active && (
+              <StatCard
+                label="Active scan"
+                value={summary.active.requested ? summary.active.status : "not requested"}
+              />
+            )}
+          </div>
+        )}
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard label="Target" value={execution?.target || "—"} />

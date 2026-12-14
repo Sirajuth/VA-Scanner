@@ -814,3 +814,353 @@ def test_api_cancel_and_retry(client, db_session):
     retry = client.post(f"/api/v1/reports/{report.id}/retry")
     assert retry.status_code == 200
     assert retry.json()["status"] == "queued"
+
+
+# --------------------------------------------------------------------------- #
+# G. Post-Phase-10 UAT remediation: report scope + severity multi-selection
+# --------------------------------------------------------------------------- #
+
+
+def _make_individual_container(db, name="Individual Assessments"):
+    """Ad-hoc container campaign that holds manual individual assessments."""
+
+    container = AssessmentCampaign(
+        name=name, assessment_type="combined", status="completed"
+    )
+    db.add(container)
+    db.flush()
+    return container
+
+
+def _seed_individual_assessments(db):
+    """Two individual assessments (A, B) in one container + an unrelated campaign."""
+
+    container = _make_individual_container(db)
+    a = _make_target(db, container, title="Assessment A", target="10.10.0.11")
+    b = _make_target(db, container, title="Assessment B", target="10.10.0.12")
+    _make_finding(db, container, a, title="A critical", severity="critical")
+    _make_finding(db, container, a, title="A low", severity="low")
+    _make_finding(db, container, b, title="B high", severity="high")
+    unrelated = _make_campaign(db)
+    unrelated_target = _make_target(db, unrelated, target="10.10.0.99")
+    _make_finding(
+        db, unrelated, unrelated_target, title="Unrelated critical", severity="critical"
+    )
+    db.commit()
+    return container, a, b
+
+
+def _stored_snapshot(report):
+    return _deserialize_snapshot(storage.read_bytes(report.snapshot_path).decode("utf-8"))
+
+
+def _pdf_stream_text(data: bytes) -> str:
+    """Best-effort text extraction from a ReportLab PDF using the stdlib only."""
+
+    import base64
+    import re
+    import zlib
+
+    contents = []
+    # (?<!end) is required: without it the pattern matches the "stream" inside
+    # every "endstream" keyword and consumes the real stream that follows.
+    for match in re.finditer(rb"(?<!end)stream\r?\n(.*?)endstream", data, re.S):
+        raw = match.group(1).rstrip(b"\r\n")
+        # ReportLab writes content streams as ASCII85 + Flate by default.
+        if raw.endswith(b"~>"):
+            # ASCII85 EOD marker; Python's a85decode(adobe=False) rejects it.
+            raw = raw[:-2]
+        try:
+            decoded = base64.a85decode(raw, adobe=False)
+        except Exception:  # noqa: BLE001 - not ASCII85 encoded
+            decoded = None
+        if decoded is None:
+            # Skip streams that are not text content (images, fonts, ...).
+            continue
+        try:
+            decoded = zlib.decompress(decoded)
+        except zlib.error:
+            # Not Flate-compressed text content (e.g. an embedded font).
+            continue
+        contents.append(decoded.decode("latin-1"))
+    # Concatenate the text-showing literals so text split into several chunks
+    # (e.g. due to kerning) is still matchable as one string.
+    literals = []
+    for content in contents:
+        for literal in re.findall(r"\((?:[^()\\]|\\.)*\)", content):
+            literals.append(literal[1:-1].replace("\\(", "(").replace("\\)", ")"))
+    return "".join(literals)
+
+
+# --- Report scope ----------------------------------------------------------- #
+
+
+def test_individual_assessment_report_isolated(db_session):
+    container, a, b = _seed_individual_assessments(db_session)
+    report = service.create_report(
+        db_session,
+        campaign_id=None,
+        report_type=ReportType.FINDINGS_EXPORT,
+        formats=[ReportFormat.CSV],
+        report_scope="individual_assessment",
+        assessment_target_id=a.id,
+    )
+    snapshot = _stored_snapshot(report)
+    assert {f.title for f in snapshot.findings} == {"A critical", "A low"}
+    assert snapshot.statistics["total_findings"] == 2
+    assert snapshot.statistics["severity_counts"]["critical"] == 1
+    assert snapshot.statistics["severity_counts"]["low"] == 1
+    assert snapshot.statistics["severity_counts"]["high"] == 0
+    # The assessment is recorded in the report metadata (report detail view).
+    assert json.loads(report.filters_json)["campaign_target_id"] == str(a.id)
+
+
+def test_individual_assessment_b_isolated_from_a(db_session):
+    container, a, b = _seed_individual_assessments(db_session)
+    report = service.create_report(
+        db_session,
+        campaign_id=None,
+        report_type=ReportType.FINDINGS_EXPORT,
+        formats=[ReportFormat.CSV],
+        report_scope="individual_assessment",
+        assessment_target_id=b.id,
+    )
+    snapshot = _stored_snapshot(report)
+    assert {f.title for f in snapshot.findings} == {"B high"}
+
+
+def test_individual_scope_ignores_widening_container_campaign(db_session):
+    """Passing the shared container campaign id cannot widen the report."""
+
+    container, a, b = _seed_individual_assessments(db_session)
+    report = service.create_report(
+        db_session,
+        campaign_id=container.id,
+        report_type=ReportType.FINDINGS_EXPORT,
+        formats=[ReportFormat.CSV],
+        report_scope="individual_assessment",
+        assessment_target_id=a.id,
+    )
+    snapshot = _stored_snapshot(report)
+    assert {f.title for f in snapshot.findings} == {"A critical", "A low"}
+
+
+def test_individual_scope_requires_assessment(db_session):
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=None,
+            report_type=ReportType.FINDINGS_EXPORT,
+            formats=[ReportFormat.CSV],
+            report_scope="individual_assessment",
+        )
+
+
+def test_individual_scope_rejects_unknown_assessment(db_session):
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=None,
+            report_type=ReportType.FINDINGS_EXPORT,
+            formats=[ReportFormat.CSV],
+            report_scope="individual_assessment",
+            assessment_target_id=uuid4(),
+        )
+
+
+def test_individual_scope_rejects_regular_campaign_target(db_session):
+    campaign, target = _seed_campaign_with_findings(db_session)
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=None,
+            report_type=ReportType.FINDINGS_EXPORT,
+            formats=[ReportFormat.CSV],
+            report_scope="individual_assessment",
+            assessment_target_id=target.id,
+        )
+
+
+def test_individual_scope_rejects_mismatched_target_filter(db_session):
+    container, a, b = _seed_individual_assessments(db_session)
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=None,
+            report_type=ReportType.FINDINGS_EXPORT,
+            formats=[ReportFormat.CSV],
+            report_scope="individual_assessment",
+            assessment_target_id=a.id,
+            filters={"campaign_target_id": str(b.id)},
+        )
+
+
+def test_individual_scope_rejects_unrelated_campaign(db_session):
+    container, a, b = _seed_individual_assessments(db_session)
+    other = _make_campaign(db_session)
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=other.id,
+            report_type=ReportType.FINDINGS_EXPORT,
+            formats=[ReportFormat.CSV],
+            report_scope="individual_assessment",
+            assessment_target_id=a.id,
+        )
+
+
+def test_campaign_scope_unchanged(db_session):
+    campaign, target = _seed_campaign_with_findings(db_session)
+    report = service.create_report(
+        db_session,
+        campaign_id=campaign.id,
+        report_type=ReportType.CAMPAIGN_ASSESSMENT,
+        formats=[ReportFormat.CSV],
+    )
+    snapshot = _stored_snapshot(report)
+    assert len(snapshot.findings) == 3
+    assert snapshot.campaign["id"] == str(campaign.id)
+
+
+def test_api_individual_scope_forwarded(client, db_session):
+    container, a, b = _seed_individual_assessments(db_session)
+    resp = client.post(
+        "/api/v1/reports",
+        json={
+            "report_type": "findings_export",
+            "formats": ["csv"],
+            "report_scope": "individual_assessment",
+            "assessment_target_id": str(a.id),
+        },
+    )
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["filters"]["campaign_target_id"] == str(a.id)
+    report = db_session.get(Report, UUID(body["id"]))
+    snapshot = _stored_snapshot(report)
+    assert {f.title for f in snapshot.findings} == {"A critical", "A low"}
+
+
+# --- Severity multi-selection ----------------------------------------------- #
+
+
+def _seed_severity_findings(db):
+    campaign = _make_campaign(db)
+    target = _make_target(db, campaign)
+    for sev in ["critical", "high", "medium", "low", "informational"]:
+        _make_finding(db, campaign, target, title=f"SevFinding-{sev}", severity=sev)
+    db.commit()
+    return campaign
+
+
+def test_severity_multi_select_filters_snapshot(db_session):
+    campaign = _seed_severity_findings(db_session)
+    snapshot = build_snapshot(
+        db_session,
+        report_type=ReportType.TECHNICAL,
+        campaign_id=campaign.id,
+        filters={"severity": ["high", "medium"]},
+    )
+    assert {f.severity for f in snapshot.findings} == {"high", "medium"}
+    assert snapshot.statistics["total_findings"] == 2
+    assert snapshot.statistics["severity_counts"]["critical"] == 0
+    assert snapshot.statistics["severity_counts"]["high"] == 1
+    assert snapshot.statistics["severity_counts"]["medium"] == 1
+
+
+def test_severity_all_five_selected(db_session):
+    campaign = _seed_severity_findings(db_session)
+    all_five = ["critical", "high", "medium", "low", "informational"]
+    snapshot = build_snapshot(
+        db_session,
+        report_type=ReportType.TECHNICAL,
+        campaign_id=campaign.id,
+        filters={"severity": all_five},
+    )
+    assert snapshot.statistics["total_findings"] == 5
+
+
+def test_severity_legacy_string_still_supported(db_session):
+    campaign = _seed_severity_findings(db_session)
+    snapshot = build_snapshot(
+        db_session,
+        report_type=ReportType.TECHNICAL,
+        campaign_id=campaign.id,
+        filters={"severity": "low"},
+    )
+    assert {f.severity for f in snapshot.findings} == {"low"}
+
+
+def test_empty_severity_selection_rejected(db_session):
+    campaign, _ = _seed_campaign_with_findings(db_session)
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=campaign.id,
+            report_type=ReportType.TECHNICAL,
+            formats=[ReportFormat.CSV],
+            filters={"severity": []},
+        )
+
+
+def test_invalid_severity_rejected(db_session):
+    campaign, _ = _seed_campaign_with_findings(db_session)
+    with pytest.raises(service.ReportError):
+        service.create_report(
+            db_session,
+            campaign_id=campaign.id,
+            report_type=ReportType.TECHNICAL,
+            formats=[ReportFormat.CSV],
+            filters={"severity": ["bogus"]},
+        )
+
+
+def test_api_invalid_severity_400(client, db_session):
+    campaign, _ = _seed_campaign_with_findings(db_session)
+    resp = client.post(
+        "/api/v1/reports",
+        json={
+            "campaign_id": str(campaign.id),
+            "report_type": "technical",
+            "formats": ["pdf"],
+            "filters": {"severity": ["not-a-severity"]},
+        },
+    )
+    assert resp.status_code == 400
+
+
+def test_severity_filter_applied_to_csv_export(db_session):
+    campaign = _seed_severity_findings(db_session)
+    report = service.create_report(
+        db_session,
+        campaign_id=campaign.id,
+        report_type=ReportType.FINDINGS_EXPORT,
+        formats=[ReportFormat.CSV],
+        filters={"severity": ["high", "medium"]},
+    )
+    generate_report(db_session, report.id)
+    artifact = service.get_artifact(db_session, report.id, ReportFormat.CSV)
+    text = storage.read_bytes(artifact.file_path).decode("utf-8")
+    assert "SevFinding-high" in text
+    assert "SevFinding-medium" in text
+    assert "SevFinding-critical" not in text
+    assert "SevFinding-informational" not in text
+
+
+def test_severity_filter_applied_to_pdf(db_session):
+    campaign = _seed_severity_findings(db_session)
+    report = service.create_report(
+        db_session,
+        campaign_id=campaign.id,
+        report_type=ReportType.TECHNICAL,
+        formats=[ReportFormat.PDF],
+        filters={"severity": ["low"]},
+    )
+    generate_report(db_session, report.id)
+    artifact = service.get_artifact(db_session, report.id, ReportFormat.PDF)
+    data = storage.read_bytes(artifact.file_path)
+    assert data[:4] == b"%PDF"
+    text = _pdf_stream_text(data)
+    assert text, "PDF content streams could not be extracted"
+    assert "SevFinding-low" in text
+    assert "SevFinding-critical" not in text

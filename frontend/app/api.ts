@@ -274,11 +274,48 @@ export const api = {
         skipped: Array<{ scanner_type: string; reason: string }>
       }>("/api/v1/scans/assess/preview", { method: "POST", body: JSON.stringify({ target }) }),
 
-    // Individual assessments monitoring (list + detail + cancel).
-    individualList: () => request<any[]>("/api/v1/scans/individual"),
+    // Individual assessments (list + detail + cancel + management).
+    individualList: (params?: { include_archived?: boolean }) => {
+      const qs = params?.include_archived ? "?include_archived=true" : ""
+      return request<any[]>(`/api/v1/scans/individual${qs}`)
+    },
     individualGet: (targetId: string) => request<any>(`/api/v1/scans/individual/${targetId}`),
     individualCancel: (targetId: string) =>
       request<any>(`/api/v1/scans/individual/${targetId}/cancel`, { method: "POST" }),
+    individualUpdate: (
+      targetId: string,
+      body: {
+        name?: string
+        target?: string
+        profile?: string
+        config?: Record<string, any>
+        authorization_acknowledged?: boolean
+      },
+    ) =>
+      request<any>(`/api/v1/scans/individual/${targetId}`, {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
+    individualArchive: (targetId: string, reason?: string) =>
+      request<any>(`/api/v1/scans/individual/${targetId}/archive`, {
+        method: "POST",
+        body: JSON.stringify({ reason: reason ?? null }),
+      }),
+    individualRestore: (targetId: string) =>
+      request<any>(`/api/v1/scans/individual/${targetId}/restore`, { method: "POST" }),
+    individualRun: (
+      targetId: string,
+      body: {
+        profile?: string
+        config?: Record<string, any>
+        authorization_acknowledged: boolean
+        active_scan_confirmed?: boolean
+      },
+    ) =>
+      request<any>(`/api/v1/scans/individual/${targetId}/run`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
 
     // Campaign-wide per-target / per-scanner progress breakdown.
     campaignProgressDetail: (campaignId: string) =>
@@ -664,6 +701,8 @@ export const api = {
       create: (body: {
         campaign_id?: string; report_type: string; formats: string[];
         filters?: Record<string, any>; title?: string;
+        report_scope?: "campaign" | "individual_assessment" | "findings_export";
+        assessment_target_id?: string;
       }) =>
         request<any>("/api/v1/reports", { method: "POST", body: JSON.stringify(body) }),
       cancel: (id: string) =>

@@ -4,7 +4,16 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 
-from sqlalchemy import DateTime, Enum as SAEnum, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    DateTime,
+    Enum as SAEnum,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -150,3 +159,47 @@ class VulnerabilityReference(UUIDMixin, TimestampMixin, Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     finding: Mapped["Finding"] = relationship("Finding", back_populates="references")
+
+
+class FindingDetection(UUIDMixin, TimestampMixin, Base):
+    """Association between a finding and one scan that detected it.
+
+    Findings are deliberately deduplicated (one row per underlying issue), but
+    a deduplicated finding must still be attributable to *every* scan that
+    detected it. Without this table an updated finding keeps only the
+    ``scan_job_id`` of the scan that first created it, so a later assessment
+    that re-detected the issue appears to have found nothing.
+
+    ``first_detected`` / ``last_detected`` on the finding stay the global
+    first-seen / last-seen; this row records the per-scan detection.
+    """
+
+    __tablename__ = "finding_detections"
+
+    finding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("findings.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    scan_job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("scan_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    campaign_target_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("campaign_targets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    detection_source: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    scanner_finding_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    detected_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "finding_id", "scan_job_id", name="uq_finding_detection_finding_job"
+        ),
+    )

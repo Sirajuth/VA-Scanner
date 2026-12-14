@@ -156,6 +156,74 @@ def target_is_scannable(value: str) -> bool:
     return validate_nmap_target(value).ok
 
 
+def validate_web_scan_target(value: str) -> TargetScope:
+    """Validate a target for an HTTP scanner (Nuclei), preserving URL detail.
+
+    Unlike :func:`validate_nmap_target`, a URL keeps its scheme, host, port and
+    path: Nuclei is an HTTP scanner and must receive the full URL, not a bare
+    hostname. The same strict character, option-injection and host validation
+    still applies, and anything that is not ``http``/``https`` (or a bare host
+    that defaults to HTTPS) is rejected so a scheme like ``gopher://`` is never
+    handed to the scanner.
+    """
+
+    text = (value or "").strip()
+    if "://" not in text:
+        # Reuse the host/IP/CIDR checks; Nuclei will infer https for a host.
+        return validate_nmap_target(text)
+
+    # A URL legitimately contains '?', '&', '=' etc., so only the checks that
+    # matter for injecting into an argv list apply -- exactly as the Nmap URL
+    # branch does before it normalises to a host.
+    if not text:
+        return TargetScope(text, "url", False, "Target must not be blank")
+    if len(text) > MAX_TARGET_LENGTH:
+        return TargetScope(
+            text, "url", False, f"Target must be at most {MAX_TARGET_LENGTH} characters"
+        )
+    if text.startswith("-"):
+        return TargetScope(
+            text, "url", False, "Target must not start with '-' (option injection is not allowed)"
+        )
+    for char in text:
+        if char.isspace() or ord(char) < 32 or ord(char) == 127:
+            return TargetScope(
+                text, "url", False, "Target must not contain whitespace or control characters"
+            )
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return TargetScope(text, "url", False, "Target URL could not be parsed")
+    if parsed.scheme.lower() not in ("http", "https"):
+        return TargetScope(
+            text,
+            "url",
+            False,
+            f"Unsupported URL scheme '{parsed.scheme}': only http and https are allowed",
+        )
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return TargetScope(text, "url", False, "Target URL has no host component")
+    host_kind, host_ok, host_message = classify_target(host)
+    if not host_ok or host_kind == "url":
+        return TargetScope(text, "url", False, host_message or "Invalid host")
+
+    warnings = ()
+    # SSRF: never hand a cloud-metadata / link-local / unspecified address to an
+    # HTTP scanner. Loopback stays allowed (authorized local lab target).
+    try:
+        import ipaddress
+
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified:
+            return TargetScope(
+                text, "url", False, "Link-local/metadata targets are not allowed"
+            )
+    except ValueError:
+        pass
+    return TargetScope(target=text, kind="url", ok=True, warnings=warnings)
+
+
 def describe_scope_limits() -> dict:
     """Return the currently enforced scope limits (surfaced by the API)."""
 

@@ -4,6 +4,7 @@ import Link from "next/link"
 import { useCallback, useEffect, useState } from "react"
 import { api, getErrorMessage } from "@/app/api"
 import DashboardShell from "@/components/DashboardShell"
+import IndividualAssessmentDialogs, { type IndividualRow } from "@/components/IndividualAssessmentDialogs"
 import Modal from "@/components/Modal"
 import { useToast } from "@/components/Toast"
 
@@ -34,6 +35,12 @@ type IndividualAssessment = {
   findings_count: number
   scanners: ScannerProgress[]
   can_cancel: boolean
+  archived_at: string | null
+  has_active_scan: boolean
+  can_edit: boolean
+  can_rerun: boolean
+  can_archive: boolean
+  saved_profile: string
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -93,17 +100,19 @@ export default function IndividualScansPage() {
   const [cancelling, setCancelling] = useState<IndividualAssessment | null>(null)
   const [cancelBusy, setCancelBusy] = useState(false)
   const [cancelError, setCancelError] = useState<string | null>(null)
+  const [includeArchived, setIncludeArchived] = useState(false)
+  const [dialog, setDialog] = useState<{ row: IndividualAssessment; mode: "edit" | "run" | "archive" } | null>(null)
 
   const load = useCallback(async () => {
     try {
-      setAssessments(await api.scans.individualList())
+      setAssessments(await api.scans.individualList({ include_archived: includeArchived }))
       setError(null)
     } catch (e) {
       setError(getErrorMessage(e, "Failed to load individual assessments."))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [includeArchived])
 
   useEffect(() => {
     load()
@@ -133,6 +142,19 @@ export default function IndividualScansPage() {
       description="Monitor unified assessments and the real status of each applicable scanner."
     >
       <div className="space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-xs text-gray-500">
+            Individual assessments are managed here, separately from campaigns.
+          </p>
+          <label className="flex items-center gap-2 text-xs text-gray-600">
+            <input
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(e) => setIncludeArchived(e.target.checked)}
+            />
+            Show archived
+          </label>
+        </div>
         {error && (
           <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>
         )}
@@ -152,9 +174,14 @@ export default function IndividualScansPage() {
                   </Link>
                   <p className="mt-1 break-all font-mono text-xs text-gray-500">{assessment.target_name} — {assessment.target}</p>
                 </div>
-                <span className={`rounded px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[assessment.status] || "bg-gray-100 text-gray-700"}`}>
-                  {assessment.status}
-                </span>
+                <div className="flex items-center gap-2">
+                  {assessment.archived_at && (
+                    <span className="rounded bg-gray-200 px-2 py-0.5 text-xs font-medium text-gray-600">archived</span>
+                  )}
+                  <span className={`rounded px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[assessment.status] || "bg-gray-100 text-gray-700"}`}>
+                    {assessment.status}
+                  </span>
+                </div>
               </div>
 
               <div className="mt-4 grid gap-3 text-xs text-gray-600 sm:grid-cols-2 lg:grid-cols-4">
@@ -178,7 +205,35 @@ export default function IndividualScansPage() {
               </div>
 
               <div className="mt-4 flex flex-wrap justify-end gap-2">
-                <Link href={`/individual/${assessment.assessment_id}`} className="rounded border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50">View details</Link>
+                <Link href={`/individual/${assessment.assessment_id}`} className="rounded border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50">View</Link>
+                {assessment.archived_at ? (
+                  <button
+                    onClick={async () => {
+                      try {
+                        await api.scans.individualRestore(assessment.assessment_id)
+                        toast.success("Assessment restored.")
+                        await load()
+                      } catch (e) {
+                        toast.error(getErrorMessage(e, "Could not restore the assessment."))
+                      }
+                    }}
+                    className="rounded border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                  >
+                    Restore
+                  </button>
+                ) : (
+                  <>
+                    {assessment.can_edit && (
+                      <button onClick={() => setDialog({ row: assessment, mode: "edit" })} className="rounded border border-gray-300 px-3 py-1.5 text-xs font-medium text-blue-600 hover:bg-blue-50">Edit</button>
+                    )}
+                    {assessment.can_rerun && (
+                      <button onClick={() => setDialog({ row: assessment, mode: "run" })} className="rounded border border-gray-300 px-3 py-1.5 text-xs font-medium text-green-700 hover:bg-green-50">Run again</button>
+                    )}
+                    {assessment.can_archive && (
+                      <button onClick={() => setDialog({ row: assessment, mode: "archive" })} className="rounded border border-gray-300 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50">Archive</button>
+                    )}
+                  </>
+                )}
                 {assessment.can_cancel && (
                   <button onClick={() => { setCancelling(assessment); setCancelError(null) }} className="rounded bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700">Cancel</button>
                 )}
@@ -187,6 +242,15 @@ export default function IndividualScansPage() {
           ))
         )}
       </div>
+
+      {dialog && (
+        <IndividualAssessmentDialogs
+          assessment={dialog.row as unknown as IndividualRow}
+          mode={dialog.mode}
+          onClose={() => setDialog(null)}
+          onDone={load}
+        />
+      )}
 
       <Modal
         open={cancelling !== null}

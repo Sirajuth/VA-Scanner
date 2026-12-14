@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,6 +32,7 @@ from app.models.finding import Finding, FindingEvidence, VulnerabilityReference
 from app.models.nmap import ScanArtifact
 from app.models.scan import ScanJob
 from app.services import artifact_store
+from app.services.finding_detections import record_detection
 from app.services.nmap_executor import run_process
 from app.services.nuclei_findings import build_findings
 from app.services.nuclei_parser import NucleiRun, parse_nuclei_jsonl
@@ -41,7 +43,7 @@ from app.services.nuclei_profiles import (
 from app.services.nmap_service import resolve_campaign_target
 from app.services.queue_service import add_event, create_job, utcnow
 from app.services.scanner_adapters import get_adapter
-from app.services.target_scope import validate_nmap_target
+from app.services.target_scope import validate_web_scan_target
 
 ADHOC_CAMPAIGN_NAME = "Ad-hoc Nuclei Scans"
 MAX_STORED_EVIDENCE_CHARS = 8000
@@ -57,6 +59,7 @@ class NucleiPreparedScan:
     warnings: List[str] = field(default_factory=list)
     target: str = ""
     target_kind: str = "unknown"
+    authorization_acknowledged: bool = False
 
 
 @dataclass
@@ -97,8 +100,10 @@ def validate_nuclei_scan_request(
     normalized, config_errors, warnings = normalize_nuclei_config(profile, raw_config)
     errors.extend(config_errors)
 
-    # Reuse the Phase 4 target scope validation (URL/host/IP/CIDR + injection).
-    scope = validate_nmap_target(campaign_target.target)
+    # HTTP-aware target validation: keeps the full URL (scheme/host/port/path)
+    # for a web target instead of the Nmap hostname normalisation, while
+    # applying the same injection and host checks.
+    scope = validate_web_scan_target(campaign_target.target)
     if not scope.ok:
         errors.append(f"Target '{campaign_target.target}' rejected: {scope.error}")
     else:
@@ -115,6 +120,7 @@ def validate_nuclei_scan_request(
             warnings=warnings,
             target=scope.target,
             target_kind=scope.kind,
+            authorization_acknowledged=authorization_acknowledged is True,
         ),
         [],
     )
@@ -135,6 +141,13 @@ def create_nuclei_job(
         profile=prepared.profile,
         config=prepared.config,
     )
+    # Only a validated explicit acknowledgement is ever persisted; a job is
+    # never silently marked as authorized.
+    if not prepared.authorization_acknowledged:
+        raise ValueError(
+            "Refusing to create a scan job without explicit authorization "
+            "acknowledgement"
+        )
     job.authorization_acknowledged = True
     job.authorized_at = utcnow()
     job.dispatch_state = "pending_dispatch"
@@ -187,6 +200,8 @@ def upsert_nuclei_finding(
     )
     if existing is not None:
         existing.last_detected = now
+        # Keep the global first-seen; record that THIS scan detected it too.
+        existing.first_detected = existing.first_detected or now
         existing.severity = severity
         existing.evidence = evidence
         existing.description = data.get("description") or existing.description
@@ -200,6 +215,15 @@ def upsert_nuclei_finding(
         if data.get("url"):
             existing.url = data["url"]
         db.flush()
+        record_detection(
+            db,
+            finding=existing,
+            scan_job_id=job.id,
+            campaign_target_id=job.campaign_target_id,
+            detection_source="nuclei",
+            scanner_finding_id=data["key"],
+            detected_at=now,
+        )
         return "updated"
 
     finding = Finding(
@@ -258,6 +282,15 @@ def upsert_nuclei_finding(
             )
         )
     db.flush()
+    record_detection(
+        db,
+        finding=finding,
+        scan_job_id=job.id,
+        campaign_target_id=job.campaign_target_id,
+        detection_source="nuclei",
+        scanner_finding_id=data["key"],
+        detected_at=now,
+    )
     return "created"
 
 
@@ -384,6 +417,73 @@ def _tail(data: bytes, limit: int = 2000) -> str:
     return data[-limit:].decode("utf-8", errors="replace") if data else ""
 
 
+_REDACTED = "<redacted-template-id>"
+
+
+def _redact_argv(argv: List[str], template_ids: List[str]) -> List[str]:
+    """Replace secret-like template IDs in a persisted argument list."""
+
+    sensitive = {tid for tid in template_ids if tid}
+    return [_REDACTED if arg in sensitive else arg for arg in argv]
+
+
+def count_selected_templates(argv: List[str], *, timeout_seconds: int = 120) -> Optional[int]:
+    """Count templates Nuclei would load for ``argv`` (``nuclei -tl``).
+
+    This turns an otherwise opaque "0 findings" into auditable coverage: it
+    proves how many templates were selected by the effective filters. It is
+    best-effort -- a missing binary or a listing timeout returns ``None`` and
+    never fails the scan.
+    """
+
+    if not argv or os.environ.get("VA_SKIP_TEMPLATE_COUNT"):
+        return None
+    list_argv = list(argv) + ["-tl"]
+    # Drop the output/format flags that do not apply to a template listing.
+    for flag in ("-jsonl", "-o", "-silent"):
+        while flag in list_argv:
+            idx = list_argv.index(flag)
+            del list_argv[idx : idx + 2 if flag in ("-o",) else idx + 1]
+    try:
+        proc = subprocess.run(
+            list_argv,
+            capture_output=True,
+            timeout=timeout_seconds,
+            shell=False,
+            text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return sum(1 for line in proc.stdout.splitlines() if line.strip())
+
+
+def classify_coverage(
+    *,
+    selected_templates: Optional[int],
+    exit_code: Optional[int],
+    timed_out: bool,
+    cancelled: bool,
+    matches: int,
+) -> str:
+    """Label a run as ``findings``, ``clean`` or ``unverified``.
+
+    A zero-match run is only "clean" (a successful scan with no matches) when
+    the process really executed a known, non-empty template set and finished
+    normally. Otherwise the absence of findings is unproven and must not be
+    read as "nothing is wrong with the target".
+    """
+
+    if matches:
+        return "findings"
+    if cancelled or timed_out or (exit_code not in (0, None)):
+        return "unverified"
+    if not selected_templates:
+        return "unverified"
+    return "clean"
+
+
 # ---------------------------------------------------------------------------
 # Read helpers used by the API
 # ---------------------------------------------------------------------------
@@ -472,13 +572,30 @@ def execute_nuclei_job(
         return NucleiExecutionOutcome(status="failed", error=str(exc))
 
     timeout = min(int(command.timeout_seconds), int(settings.SCAN_TIMEOUT_SECONDS))
+    selected_templates = count_selected_templates(command.argv)
+    # Persisted argv is evidence, but a template ID may itself name a secret
+    # (e.g. "gitlab-personal-access-token"). Redact those exact values.
+    redacted_argv = _redact_argv(command.argv, command.config.get("template_ids") or [])
     job.scanner_version = health.version
     job.execution_metadata_json = json.dumps(
         {
             "profile": prepared.profile,
             "target": prepared.target,
             "target_kind": prepared.target_kind,
-            "argv": command.argv,
+            "argv": redacted_argv,
+            # Effective filters, copied from the command's normalised config so
+            # the evidence shows what actually ran (not what was requested).
+            "filters": {
+                "severities": command.config.get("severities"),
+                "template_tags": command.config.get("template_tags"),
+                "template_ids": command.config.get("template_ids"),
+                "excluded_template_ids": command.config.get("excluded_template_ids"),
+                "rate_limit": command.config.get("rate_limit"),
+                "concurrency": command.config.get("concurrency"),
+                "request_timeout_seconds": command.config.get("request_timeout_seconds"),
+                "retries": command.config.get("retries"),
+            },
+            "selected_templates": selected_templates,
             "timeout_seconds": timeout,
             "template_dir": settings.NUCLEI_TEMPLATE_DIR,
             "warnings": list(command.warnings),
@@ -529,8 +646,16 @@ def execute_nuclei_job(
             "timed_out": result.timed_out,
             "cancelled": result.cancelled,
             "output_truncated": result.truncated,
+            "selected_templates": selected_templates,
             "stderr_tail": _tail(result.stderr, 1200),
         }
+    )
+    summary["coverage"] = classify_coverage(
+        selected_templates=selected_templates,
+        exit_code=result.exit_code,
+        timed_out=result.timed_out,
+        cancelled=result.cancelled,
+        matches=summary["matches"],
     )
 
     # --- persist artifacts (log + raw JSONL) -----------------------------
@@ -547,7 +672,8 @@ def execute_nuclei_job(
         (
             f"matches={summary['matches']} malformed={summary['malformed_lines']} "
             f"findings_created={summary['findings_created']} "
-            f"findings_deduplicated={summary['findings_deduplicated']}"
+            f"findings_deduplicated={summary['findings_deduplicated']} "
+            f"selected_templates={selected_templates} coverage={summary['coverage']}"
         ),
     )
 

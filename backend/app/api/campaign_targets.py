@@ -27,6 +27,7 @@ from app.schemas.target import (
 )
 from app.schemas.common import PaginatedResponse
 from app.services.validators import canonical_target_key, validate_target_info
+from app.services.asset_registry import resolve_single_target_asset
 from app.api.errors import ValidationErrorEnvelope
 
 router = APIRouter(tags=["campaign-targets"])
@@ -246,9 +247,13 @@ def add_campaign_targets(
             if key in seen:
                 raise conflict(f"Target '{value}' is already in this campaign")
             seen.add(key)
+            # Integrate with the Asset registry: reuse an existing Asset or
+            # create a new one, keeping Assets and campaign targets consistent.
+            asset = resolve_single_target_asset(db, name=value, target=value)
             new_targets.append(
                 CampaignTarget(
                     campaign_id=campaign_id,
+                    asset_id=asset.id,
                     title=value,
                     target=value,
                     position=position,
@@ -349,9 +354,14 @@ def add_bulk_targets(
 
     new_targets: list[CampaignTarget] = []
     for parsed in result.parsed:
+        # Integrate with the Asset registry (preserving the supplied name).
+        asset = resolve_single_target_asset(
+            db, name=parsed.name, target=parsed.target
+        )
         new_targets.append(
             CampaignTarget(
                 campaign_id=campaign_id,
+                asset_id=asset.id,
                 title=parsed.name,
                 target=parsed.target,
                 position=position,

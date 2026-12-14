@@ -19,7 +19,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models.campaign import AssessmentCampaign
+from app.models.campaign import AssessmentCampaign, CampaignTarget
+from app.models.finding import Severity
 from app.models.report import (
     CANCELLABLE_STATUSES,
     RETRYABLE_STATUSES,
@@ -36,6 +37,15 @@ from app.services.reporting.snapshot import build_snapshot, snapshot_to_json
 logger = logging.getLogger(__name__)
 
 PRIMARY_FORMAT_ORDER = [ReportFormat.PDF, ReportFormat.DOCX, ReportFormat.XLSX, ReportFormat.CSV]
+
+# Authoritative severity ordering for report filtering and deterministic output.
+SEVERITY_ORDER = [
+    Severity.CRITICAL,
+    Severity.HIGH,
+    Severity.MEDIUM,
+    Severity.LOW,
+    Severity.INFORMATIONAL,
+]
 
 # Advisory-lock key space for report version allocation (arbitrary constant).
 _VERSION_LOCK_BASE = 0x5245_504F  # 'REPO'
@@ -76,6 +86,7 @@ def _normalize_filters(filters: Dict[str, Any]) -> Dict[str, Any]:
         "severity",
         "detection_source",
         "verification_status",
+        "report_scope",
         "campaign_target_id",
         "asset_id",
         "include_evidence",
@@ -83,10 +94,45 @@ def _normalize_filters(filters: Dict[str, Any]) -> Dict[str, Any]:
     }
     normalized: Dict[str, Any] = {}
     for key, value in (filters or {}).items():
-        if key not in allowed_keys or value in (None, "", []):
+        if key not in allowed_keys:
+            continue
+        if key == "severity":
+            # Omitting severity keeps the legacy "all severities" behavior,
+            # but an explicitly empty or invalid selection is rejected below
+            # instead of silently widening the report.
+            if value is None or value == "":
+                continue
+            normalized[key] = _normalize_severity(value)
+            continue
+        if value in (None, "", []):
             continue
         normalized[key] = value
     return normalized
+
+
+def _normalize_severity(value: Any) -> List[str]:
+    """Normalize a severity selection to a de-duplicated, ordered list.
+
+    A legacy single severity string stays supported. An explicitly empty
+    selection or an unknown severity raises ``ReportError`` so an invalid
+    request can never silently fall back to "all severities".
+    """
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        raise ReportError("severity must be a string or a list of severities")
+    if not values:
+        raise ReportError(
+            "Select at least one severity, or omit severity to include all severities"
+        )
+    invalid = [v for v in values if v not in SEVERITY_ORDER]
+    if invalid:
+        raise ReportError(
+            "Unsupported severity: " + ", ".join(str(v) for v in invalid)
+        )
+    return sorted(dict.fromkeys(values), key=SEVERITY_ORDER.index)
 
 
 def get_next_version(db: Session, campaign_id: Optional[UUID], report_type: str) -> int:
@@ -123,6 +169,8 @@ def create_report(
     requested_by: Optional[str] = None,
     generated_by: Optional[UUID] = None,
     title: Optional[str] = None,
+    report_scope: Optional[str] = None,
+    assessment_target_id: Optional[UUID] = None,
 ) -> Report:
     """Validate inputs, build an immutable snapshot and create a queued report.
 
@@ -135,10 +183,49 @@ def create_report(
     ordered_formats = _validate_formats(formats)
     normalized_filters = _normalize_filters(filters)
 
+    if report_scope not in (None, "campaign", "individual_assessment", "findings_export"):
+        raise ReportError(f"Unsupported report scope: {report_scope}")
+    if report_scope == "individual_assessment" and assessment_target_id is None:
+        raise ReportError("Individual assessment scope requires an assessment target")
+    if assessment_target_id is not None and report_scope != "individual_assessment":
+        raise ReportError("assessment_target_id requires individual_assessment scope")
+
+    if report_scope == "individual_assessment":
+        target = db.get(CampaignTarget, assessment_target_id)
+        if target is None:
+            raise ReportError("Individual assessment not found")
+        container = db.get(AssessmentCampaign, target.campaign_id)
+        # Individual assessments are CampaignTarget rows under an ad-hoc
+        # container campaign (see scan_orchestration.ADHOC_CAMPAIGN_NAMES).
+        # A target from a regular assessment campaign is not an individual
+        # assessment and must not be reportable as one.
+        from app.services.scan_orchestration import ADHOC_CAMPAIGN_NAMES
+
+        if container is None or container.name not in ADHOC_CAMPAIGN_NAMES:
+            raise ReportError("Selected target is not an individual assessment")
+        if campaign_id is not None and campaign_id != target.campaign_id:
+            raise ReportError(
+                "Individual assessment does not belong to the selected campaign"
+            )
+
     if campaign_id is not None:
         campaign = db.get(AssessmentCampaign, campaign_id)
         if campaign is None:
             raise ReportError("Campaign not found")
+
+    # An explicit campaign filter must not be able to widen an individual
+    # assessment report beyond its selected target.
+    if report_scope == "individual_assessment" and normalized_filters.get("campaign_target_id"):
+        if str(normalized_filters["campaign_target_id"]) != str(assessment_target_id):
+            raise ReportError(
+                "campaign_target_id filter does not match the selected assessment"
+            )
+
+    if report_scope == "individual_assessment":
+        # Record the selected assessment in the report metadata so the report
+        # detail view identifies it. The snapshot still keys isolation on the
+        # validated assessment target id, never on this display filter.
+        normalized_filters.setdefault("campaign_target_id", str(assessment_target_id))
 
     version = get_next_version(db, campaign_id, report_type)
 
@@ -147,6 +234,8 @@ def create_report(
         db,
         report_type=report_type,
         campaign_id=campaign_id,
+        report_scope=report_scope,
+        assessment_target_id=assessment_target_id,
         filters=normalized_filters,
     )
     snapshot_json = snapshot_to_json(snapshot)
@@ -156,7 +245,11 @@ def create_report(
     if title:
         name = title.strip()[:255]
     else:
-        base = campaign.name if campaign_id and (campaign := db.get(AssessmentCampaign, campaign_id)) else "Findings"
+        if report_scope == "individual_assessment":
+            target = db.get(CampaignTarget, assessment_target_id)
+            base = f"Individual Assessment — {target.title}" if target else "Individual Assessment"
+        else:
+            base = campaign.name if campaign_id and (campaign := db.get(AssessmentCampaign, campaign_id)) else "Findings"
         name = f"{base} — {report_type.replace('_', ' ').title()} v{version}"[:255]
 
     report = Report(

@@ -19,6 +19,20 @@ class ReportCreateRequest(BaseModel):
     formats: List[str] = Field(default_factory=lambda: [ReportFormat.PDF])
     filters: Dict[str, Any] = Field(default_factory=dict)
     title: Optional[str] = Field(default=None, max_length=255)
+    # Scope discriminator. ``campaign`` keeps the legacy behavior; selecting
+    # ``individual_assessment`` requires ``assessment_target_id`` and makes the
+    # snapshot contain only that target's findings, validated server-side.
+    report_scope: Optional[str] = "campaign"
+    assessment_target_id: Optional[UUID] = None
+
+    @field_validator("report_scope")
+    @classmethod
+    def _valid_scope(cls, value: Optional[str]) -> Optional[str]:
+        if value in (None, "campaign", "individual_assessment", "findings_export"):
+            return value
+        raise ValueError(
+            "report_scope must be one of campaign, individual_assessment, findings_export"
+        )
 
     @field_validator("report_type")
     @classmethod

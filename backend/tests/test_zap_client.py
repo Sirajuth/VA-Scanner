@@ -36,6 +36,25 @@ class _FakeZap(BaseHTTPRequestHandler):
             body = {"status": "100"}
         elif path == "/JSON/spider/view/results":
             body = {"results": ["http://t/1", "http://t/2"]}
+        elif path == "/JSON/ajaxSpider/view/results":
+            body = {
+                "results": [
+                    {
+                        "requestHeader": "GET http://t/a HTTP/1.1\r\nhost: t\r\n",
+                        "responseBody": "<html>secret body</html>",
+                    },
+                    {
+                        "requestHeader": "POST http://t/b?x=1 HTTP/1.1\r\nhost: t\r\n",
+                        "responseBody": "",
+                    },
+                    # duplicate URL and an entry without a usable request line
+                    {
+                        "requestHeader": "GET http://t/a HTTP/1.1\r\n",
+                        "responseBody": "",
+                    },
+                    {"note": "no request header"},
+                ]
+            }
         elif path == "/JSON/core/view/alerts":
             body = {"alerts": [{"pluginid": "10038", "alert": "Header", "riskdesc": "Low"}]}
         elif path.startswith("/JSON/bad/view/fail"):
@@ -103,6 +122,12 @@ def test_spider_results_parsed(fake_zap):
     assert client.spider_results(1) == ["http://t/1", "http://t/2"]
 
 
+def test_ajax_spider_results_extracts_urls_not_objects(fake_zap):
+    client = ZapClient(api_url=fake_zap, api_key="k")
+    # ZAP returns message objects; only the URLs must be kept (deduplicated).
+    assert client.ajax_spider_results() == ["http://t/a", "http://t/b?x=1"]
+
+
 def test_spider_status_parsed(fake_zap):
     client = ZapClient(api_url=fake_zap, api_key="k")
     assert client.spider_status(1) == 100
@@ -144,3 +169,45 @@ def test_default_client_uses_configured_settings(monkeypatch):
     client = ZapClient()
     assert client.api_url == "http://cfg:9999"
     assert client.api_key == "cfg-key"
+
+
+def test_spider_status_api_failure_is_not_completion(monkeypatch):
+    client = ZapClient(api_url="http://unused", api_key="k")
+    monkeypatch.setattr(client, "_view", lambda *a, **k: (_ for _ in ()).throw(ZapError("offline")))
+    with pytest.raises(ZapError):
+        client.spider_status(1)
+
+
+def test_spider_status_malformed_is_not_completion(monkeypatch):
+    client = ZapClient(api_url="http://unused", api_key="k")
+    monkeypatch.setattr(client, "_view", lambda *a, **k: {"status": "unknown"})
+    with pytest.raises(ZapError):
+        client.spider_status(1)
+
+
+def test_active_status_out_of_range_is_rejected(monkeypatch):
+    client = ZapClient(api_url="http://unused", api_key="k")
+    monkeypatch.setattr(client, "_view", lambda *a, **k: {"status": "101"})
+    with pytest.raises(ZapError):
+        client.ascan_status(1)
+
+
+def test_ajax_unknown_status_is_rejected(monkeypatch):
+    client = ZapClient(api_url="http://unused", api_key="k")
+    monkeypatch.setattr(client, "_view", lambda *a, **k: {"status": "mystery"})
+    with pytest.raises(ZapError):
+        client.ajax_spider_status()
+
+
+def test_passive_queue_api_failure_is_not_zero(monkeypatch):
+    client = ZapClient(api_url="http://unused", api_key="k")
+    monkeypatch.setattr(client, "_view", lambda *a, **k: (_ for _ in ()).throw(ZapError("offline")))
+    with pytest.raises(ZapError):
+        client.pscan_records_to_scan()
+
+
+def test_passive_queue_malformed_is_rejected(monkeypatch):
+    client = ZapClient(api_url="http://unused", api_key="k")
+    monkeypatch.setattr(client, "_view", lambda *a, **k: {"recordsToScan": "many"})
+    with pytest.raises(ZapError):
+        client.pscan_records_to_scan()

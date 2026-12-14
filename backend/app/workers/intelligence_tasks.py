@@ -10,6 +10,7 @@ from typing import Any, Dict
 from celery import shared_task
 from sqlalchemy import select
 
+from app.config import settings
 from app.db.session import SessionLocal
 from app.models.intelligence import (
     FindingEnrichmentJob,

@@ -19,7 +19,7 @@ Design rules (mirroring the Nmap / Nuclei normalisers):
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from app.services.zap_parser import ZapAlert, ZapAlertRun
@@ -28,6 +28,25 @@ MAX_EVIDENCE_TEXT_CHARS = 8000
 MAX_RAW_JSON_CHARS = 6000
 
 STATUS_UNVERIFIED = "unverified"
+
+# ZAP self-diagnostics: these alerts describe the ZAP installation itself (an
+# outdated ZAP, a ZAP-side misconfiguration, ...), not a weakness of the scanned
+# target. They must never be presented as target vulnerabilities.
+SELF_WARNING_PLUGIN_IDS = frozenset(
+    {
+        "10116",  # ZAP is Out of Date
+        "10115",  # Re-examine Directive
+    }
+)
+
+
+def is_scanner_self_warning(alert: ZapAlert) -> bool:
+    """Return True when a ZAP alert is about ZAP itself, not the target."""
+
+    if alert.plugin_id in SELF_WARNING_PLUGIN_IDS:
+        return True
+    name = (alert.name or "").strip().lower()
+    return name.startswith("zap is ") or name.startswith("zap: ")
 
 
 def _stable_key(alert: ZapAlert, target_host: str) -> str:
@@ -59,6 +78,8 @@ def _endpoint_scheme(alert: ZapAlert) -> Optional[str]:
 
 def _evidence_text(alert: ZapAlert, target: str) -> str:
     lines: List[str] = []
+    if is_scanner_self_warning(alert):
+        lines.append("Scanner self-diagnostic (about the ZAP installation, not the target)")
     lines.append(f"Plugin ID: {alert.plugin_id}")
     lines.append(f"Name: {alert.name}")
     lines.append(f"Risk: {alert.risk}")
@@ -134,6 +155,9 @@ def build_finding(alert: ZapAlert, target: str) -> Optional[Dict[str, Any]]:
         "description": alert.description,
         # ZAP risks: high / medium / low / informational. No critical invented.
         "severity": alert.risk,
+        # Provenance: a ZAP self-diagnostic is kept (as evidence) but labelled
+        # so the UI/report can exclude it from target vulnerabilities.
+        "is_scanner_self_warning": is_scanner_self_warning(alert),
         # ZAP alerts do not carry CVE or CVSS values; leave them unset (no fabrication).
         "cvss_score": None,
         "cve_id": None,
@@ -170,3 +194,13 @@ def build_findings(run: ZapAlertRun, target: str) -> List[Dict[str, Any]]:
         seen.add(key)
         findings.append(finding)
     return findings
+
+
+def split_findings(findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split normalised findings into ``(target_findings, self_warnings)``."""
+
+    target: List[Dict[str, Any]] = []
+    self_warnings: List[Dict[str, Any]] = []
+    for finding in findings:
+        (self_warnings if finding.get("is_scanner_self_warning") else target).append(finding)
+    return target, self_warnings

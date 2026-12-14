@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useState } from "react"
 import DashboardShell from "@/components/DashboardShell"
-import BackButton from "@/components/BackButton"
 import { api, ApiError } from "@/app/api"
 
 type Observation = {
@@ -129,8 +128,6 @@ export default function CorrelationPage() {
       description="Observations from different scanners grouped by shared CVE and asset identity. Original scanner findings are preserved and individually inspectable."
     >
       <div className="space-y-4">
-        <BackButton fallbackHref="/" />
-
         {error && (
           <div role="alert" className="rounded-md bg-red-50 border border-red-200 p-3 text-sm text-red-700">{error}</div>
         )}

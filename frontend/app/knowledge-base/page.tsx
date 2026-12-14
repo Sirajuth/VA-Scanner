@@ -110,11 +110,8 @@ export default function KnowledgeBasePage() {
 
           {/* Provider status */}
           <div className="rounded-lg border border-gray-200 bg-white overflow-hidden">
-            <div className="px-5 py-4 border-b border-gray-200 flex justify-between items-center">
+            <div className="px-5 py-4 border-b border-gray-200">
               <h3 className="text-sm font-semibold text-gray-900">Intelligence Providers</h3>
-              <Link href="/knowledge-base/sync" className="text-sm text-blue-600 hover:underline">
-                Sync History →
-              </Link>
             </div>
             <table className="min-w-full divide-y divide-gray-200 text-sm">
               <thead className="bg-gray-50">

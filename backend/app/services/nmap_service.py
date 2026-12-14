@@ -31,6 +31,7 @@ from app.models.finding import Finding, FindingEvidence, VulnerabilityReference
 from app.models.nmap import ScanArtifact, ScanHost, ScanPort, ScanScriptResult
 from app.models.scan import ScanJob
 from app.services import artifact_store
+from app.services.finding_detections import record_detection
 from app.services.nmap_findings import build_findings, classify_script_state
 from app.services.nmap_parser import NmapRun, parse_nmap_xml
 from app.services.nmap_executor import run_process
@@ -57,6 +58,7 @@ class PreparedScan:
     warnings: List[str] = field(default_factory=list)
     target: str = ""
     target_kind: str = "unknown"
+    authorization_acknowledged: bool = False
 
 
 @dataclass
@@ -179,6 +181,7 @@ def validate_scan_request(
             warnings=warnings,
             target=scope.target,
             target_kind=scope.kind,
+            authorization_acknowledged=authorization_acknowledged is True,
         ),
         [],
     )
@@ -199,6 +202,13 @@ def create_nmap_job(
         profile=prepared.profile,
         config=prepared.config,
     )
+    # Only a validated explicit acknowledgement is ever persisted; a job is
+    # never silently marked as authorized.
+    if not prepared.authorization_acknowledged:
+        raise ValueError(
+            "Refusing to create a scan job without explicit authorization "
+            "acknowledgement"
+        )
     job.authorization_acknowledged = True
     job.authorized_at = utcnow()
     job.dispatch_state = "pending_dispatch"
@@ -400,6 +410,8 @@ def upsert_finding(
     )
     if existing is not None:
         existing.last_detected = now
+        # Global first-seen is preserved; this scan is recorded as a detector.
+        existing.first_detected = existing.first_detected or now
         existing.severity = data["severity"]
         existing.evidence = evidence
         existing.description = data.get("description") or existing.description
@@ -409,6 +421,15 @@ def upsert_finding(
         if data.get("cwe_id"):
             existing.cwe_id = data["cwe_id"]
         db.flush()
+        record_detection(
+            db,
+            finding=existing,
+            scan_job_id=job.id,
+            campaign_target_id=job.campaign_target_id,
+            detection_source="nmap",
+            scanner_finding_id=data["key"],
+            detected_at=now,
+        )
         return "updated"
 
     finding = Finding(
@@ -455,6 +476,15 @@ def upsert_finding(
             )
         )
     db.flush()
+    record_detection(
+        db,
+        finding=finding,
+        scan_job_id=job.id,
+        campaign_target_id=job.campaign_target_id,
+        detection_source="nmap",
+        scanner_finding_id=data["key"],
+        detected_at=now,
+    )
     return "created"
 
 

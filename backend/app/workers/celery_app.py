@@ -34,6 +34,7 @@ app.conf.update(
     # Explicit queue declarations isolate AI from scanner capacity.
     task_queues=(
         Queue("scans"),
+        Queue("zap"),
         Queue("intelligence"),
         Queue("ai"),
         # Dedicated reporting queue so report rendering never consumes scanner
@@ -46,8 +47,10 @@ app.conf.update(
     ),
     task_routes={
         "app.workers.scan_tasks.execute_scan_task": {"queue": "scans"},
+        "app.workers.scan_tasks.execute_zap_scan_task": {"queue": "zap"},
         "app.workers.scan_tasks.dispatch_queued_jobs_task": {"queue": "scans"},
         "app.workers.scan_tasks.reconcile_jobs_task": {"queue": "scans"},
+        "app.workers.scan_tasks.reconcile_zap_cleanup_task": {"queue": "control"},
         # Health probes run on the control queue so a saturated scans queue can
         # never make the UI report a healthy scanner as unreachable.
         "app.workers.scan_tasks.nmap_health_probe": {"queue": "control"},
@@ -75,6 +78,10 @@ app.conf.update(
             "time_limit": int(os.getenv("SCAN_TIMEOUT_SECONDS", "3600")),
             "soft_time_limit": int(os.getenv("SCAN_SOFT_TIMEOUT_SECONDS", "3500")),
         },
+        "app.workers.scan_tasks.execute_zap_scan_task": {
+            "time_limit": int(os.getenv("ZAP_ABSOLUTE_SAFETY_TIMEOUT_SECONDS", "7800")),
+            "soft_time_limit": max(1, int(os.getenv("ZAP_ABSOLUTE_SAFETY_TIMEOUT_SECONDS", "7800")) - 300),
+        },
         "app.workers.ai_tasks.run_ai_analysis_task": {
             "rate_limit": int(os.getenv("AI_TASK_RATE_LIMIT", "6")),
             "time_limit": int(os.getenv("AI_TIMEOUT_SECONDS", "120")),
@@ -99,6 +106,10 @@ app.conf.update(
         "reconcile-jobs": {
             "task": "app.workers.scan_tasks.reconcile_jobs_task",
             "schedule": 60.0,
+        },
+        "reconcile-zap-cleanup": {
+            "task": "app.workers.scan_tasks.reconcile_zap_cleanup_task",
+            "schedule": 30.0,
         },
         "sync-kev-catalog": {
             "task": "app.workers.intelligence_tasks.sync_kev_task",
